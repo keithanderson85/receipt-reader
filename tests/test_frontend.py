@@ -19,8 +19,10 @@ def test_capture_screen_flow_in_a_simulated_browser(client, tmp_path):
 
     result = subprocess.run(['node', str(FRONTEND / 'capture_flow.js'), str(html)],
                             capture_output=True, text=True, timeout=120)
+    print(result.stdout)                      # visible with `pytest -s`
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'ALL PASSED' in result.stdout
+    assert result.stdout.count('PASS ') >= 40, 'the camera flow script ran fewer checks than expected'
 
 
 def test_spending_chart_interactions_in_a_simulated_browser(client, add_expense, tmp_path):

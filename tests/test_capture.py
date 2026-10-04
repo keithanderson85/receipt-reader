@@ -36,7 +36,23 @@ def test_capture_requires_login(anon):
 
 def test_capture_page_renders(client):
     html = client.get('/capture').get_data(as_text=True)
-    assert 'Take photo' in html and 'From gallery' in html and 'Save receipt' in html
+    assert 'Scan new receipt' in html and 'From gallery' in html and 'Save receipt' in html
+
+
+def test_capture_page_has_the_in_app_camera_and_the_older_options(client):
+    html = client.get('/capture').get_data(as_text=True)
+    for element in ('id="camOverlay"', 'id="camVideo"', 'id="camShutter"', 'id="camRetake"', 'id="camAdd"', 'id="camDone"',
+                    'id="sessionList"'):
+        assert element in html
+    assert 'Retake' in html and 'Add another part' in html and 'Done' in html
+    assert 'Phone camera app' in html and 'capture="environment"' in html            # the native camera app is still offered
+    assert 'id="otherWays"' in html
+
+
+def test_the_camera_overlay_starts_hidden(client):
+    html = client.get('/capture').get_data(as_text=True)
+    assert re.search(r'<div class="cam" id="camOverlay" hidden', html)
+    assert 'class="capture-bar d-none"' in html                                      # gallery save bar only shows once photos are added
 
 
 # ---- processing ----------------------------------------------------------------
