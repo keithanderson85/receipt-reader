@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block title %}{% if editing %}Edit Expense{% else %}Review Receipt{% endif %} - Receipt Reader{% endblock %}
+{% block title %}{% if editing %}Edit Expense{% elif manual %}Add Expense{% else %}Review Receipt{% endif %} - Receipt Reader{% endblock %}
 
 {# Focused flow: hide the bottom tab bar so the Save bar owns the bottom edge #}
 {% block bottom_nav %}{% endblock %}
@@ -24,11 +24,11 @@
 {% set has_duplicates = duplicates and (duplicates.exact_file or duplicates.exact_match or duplicates.similar) %}
 
 <div class="d-flex align-items-center gap-2 mb-3">
-    <a href="{% if editing %}{{ url_for('view_expenses') }}{% else %}{{ url_for('index') }}{% endif %}" class="btn btn-outline-secondary btn-sm px-2" aria-label="Back"><i class="bi bi-arrow-left"></i></a>
+    <a href="{% if editing or manual %}{{ url_for('view_expenses') }}{% else %}{{ url_for('index') }}{% endif %}" class="btn btn-outline-secondary btn-sm px-2" aria-label="Back"><i class="bi bi-arrow-left"></i></a>
     <div class="me-auto">
-        <h1 class="h4 fw-bold mb-0" style="letter-spacing:-.02em;">{% if editing %}Edit expense{% else %}Review receipt{% endif %}</h1>
+        <h1 class="h4 fw-bold mb-0" style="letter-spacing:-.02em;">{% if editing %}Edit expense{% elif manual %}Add expense{% else %}Review receipt{% endif %}</h1>
         <div class="small text-secondary">
-            {% if editing %}Fix anything the scan got wrong.{% else %}Check the details, then save.{% endif %}
+            {% if editing %}Fix details or attach documentation.{% elif manual %}Enter an expense manually — attach a receipt or photo if you have one.{% else %}Check the details, then save.{% endif %}
             {% if ocr_result.get('is_multipage') and ocr_result.get('page_count') %}· read from {{ ocr_result.page_count }} {{ 'photos' if 'photos' in (ocr_result.get('method') or '') else 'pages' }}{% endif %}
         </div>
     </div>
@@ -37,9 +37,18 @@
         <button class="btn btn-outline-secondary btn-sm px-2" type="button" data-bs-toggle="dropdown" aria-label="More actions"><i class="bi bi-three-dots-vertical"></i></button>
         <ul class="dropdown-menu dropdown-menu-end">
             <li><a class="dropdown-item" href="{{ url_for('view_expense_items', expense_id=expense_id) }}"><i class="bi bi-list-check me-2"></i>Item details</a></li>
+            {% if filename %}
             <li>
                 <form action="{{ url_for('reprocess_expense', expense_id=expense_id) }}" method="post" class="m-0" onsubmit="return confirm('Re-scan this receipt with AI? This uses credits and replaces the values below with the new results.')">
                     <button type="submit" class="dropdown-item"><i class="bi bi-arrow-repeat me-2"></i>Re-scan receipt</button>
+                </form>
+            </li>
+            {% endif %}
+            <li><hr class="dropdown-divider"></li>
+            <li>
+                <form action="{{ url_for('delete_expense', expense_id=expense_id) }}" method="post" class="m-0" onsubmit="return confirm('Delete this expense permanently? This cannot be undone.');">
+                    {{ form.hidden_tag() }}
+                    <button type="submit" class="dropdown-item text-danger"><i class="bi bi-trash me-2"></i>Delete expense</button>
                 </form>
             </li>
         </ul>
@@ -80,24 +89,36 @@
 {% endif %}
 
 <div class="review-grid">
-    {# ---- receipt image ---------------------------------------------- #}
+    {# ---- receipt / documentation preview ---------------------------- #}
     {% if filename %}
+    {% set is_pdf = filename.lower().endswith('.pdf') %}
     <aside class="review-receipt">
         <div class="card overflow-hidden">
+            {% if is_pdf %}
+            <div class="card-body text-center py-4">
+                <i class="bi bi-file-earmark-pdf text-danger fs-1 d-block mb-2"></i>
+                <div class="small text-secondary text-truncate mb-3">{{ filename }}</div>
+                <a href="{{ url_for('uploaded_file', filename=filename) }}" target="_blank" rel="noopener" class="btn btn-outline-primary btn-sm">
+                    <i class="bi bi-box-arrow-up-right me-1"></i> Open PDF
+                </a>
+            </div>
+            {% else %}
             <button type="button" class="receipt-preview" data-bs-toggle="modal" data-bs-target="#receiptPreviewModal" aria-label="View full receipt">
                 <img src="{{ url_for('uploaded_file', filename=filename) }}" alt="Receipt" onerror="this.closest('.review-receipt').classList.add('no-image')">
                 <span class="receipt-fade d-lg-none"><i class="bi bi-arrows-fullscreen me-1"></i> Tap to enlarge</span>
             </button>
+            {% endif %}
         </div>
     </aside>
     {% endif %}
 
     {# ---- form ------------------------------------------------------- #}
     <div class="review-form" id="formColumn">
-        <form action="{% if editing %}{{ url_for('update_expense', expense_id=expense_id) }}{% else %}{{ url_for('save_expense') }}{% endif %}" method="post" id="expenseForm" autocomplete="off">
+        <form action="{% if editing %}{{ url_for('update_expense', expense_id=expense_id) }}{% elif manual %}{{ url_for('new_expense') }}{% else %}{{ url_for('save_expense') }}{% endif %}" method="post" enctype="multipart/form-data" id="expenseForm" autocomplete="off">
             {{ form.hidden_tag() }}
             {{ form.raw_json() }}
-            <input type="hidden" name="filename" value="{{ filename }}">
+            <input type="hidden" name="filename" value="{{ filename or '' }}">
+            {% if manual %}<input type="hidden" name="save_action" id="saveActionInput" value="save">{% endif %}
             {% if ocr_result.get('scan_id') %}<input type="hidden" name="scan_id" value="{{ ocr_result.scan_id }}">{% endif %}
             {% if ocr_result.file_hash %}<input type="hidden" name="file_hash" value="{{ ocr_result.file_hash }}">{% endif %}
             {% if ocr_result.get('processed_filename') %}<input type="hidden" name="processed_filename" value="{{ ocr_result.processed_filename }}">{% endif %}
@@ -212,10 +233,30 @@
                 </div>
             </div></div>
 
+            {# Optional receipt / documentation upload #}
+            {% if manual or editing %}
+            <div class="card mb-3"><div class="card-body">
+                <h2 class="section-title">Receipt or documentation</h2>
+                {% if filename %}
+                <details class="small">
+                    <summary class="text-secondary" style="cursor:pointer;">Replace attached file ({{ filename }})</summary>
+                    <div class="mt-2">
+                        <input type="file" name="receipt_file" id="receipt_file" class="form-control form-control-sm" accept="image/*,.pdf">
+                        <div class="form-text">JPG, PNG, WEBP, or PDF. Uploading a new file replaces the current attachment.</div>
+                    </div>
+                </details>
+                {% else %}
+                <label class="form-label small text-secondary" for="receipt_file">Optional — attach a receipt, photo of the item, bank screenshot, or PDF</label>
+                <input type="file" name="receipt_file" id="receipt_file" class="form-control" accept="image/*,.pdf">
+                <div class="form-text">No receipt (e.g. pawn shop or cash purchase)? Leave blank and record the details in Notes below.</div>
+                {% endif %}
+            </div></div>
+            {% endif %}
+
             {# Notes #}
             <div class="card mb-3"><div class="card-body">
-                <h2 class="section-title">Notes</h2>
-                {{ form.description(class="form-control", rows="2", placeholder="Business purpose, warranty info, …", **{'aria-label': 'Notes'}) }}
+                <h2 class="section-title">Notes / tax documentation</h2>
+                {{ form.description(class="form-control", rows="3" if manual else "2", placeholder="Business purpose, payment method (cash/card), item details, or why there is no receipt (e.g. pawn shop purchase)…", **{'aria-label': 'Notes'}) }}
                 {% if form.description.errors %}<div class="text-danger small">{{ form.description.errors[0] }}</div>{% endif %}
             </div></div>
 
@@ -227,7 +268,12 @@
             {% endif %}
 
             <div class="action-bar">
-                <a href="{% if editing %}{{ url_for('view_expenses') }}{% else %}{{ url_for('index') }}{% endif %}" class="btn btn-outline-secondary btn-tap">Cancel</a>
+                <a href="{% if editing or manual %}{{ url_for('view_expenses') }}{% else %}{{ url_for('index') }}{% endif %}" class="btn btn-outline-secondary btn-tap">Cancel</a>
+                {% if manual %}
+                <button type="submit" class="btn btn-outline-primary btn-tap" id="saveAnotherBtn">
+                    <i class="bi bi-plus-circle me-1"></i> Save &amp; add another
+                </button>
+                {% endif %}
                 <button type="submit" class="btn {{ 'btn-success' if editing else 'btn-primary' }} btn-tap flex-grow-1" id="saveBtn">
                     <i class="bi bi-check-lg me-1"></i> {% if editing %}Update expense{% else %}Save expense{% endif %}
                 </button>
@@ -236,7 +282,7 @@
     </div>
 </div>
 
-{% if filename %}
+{% if filename and not filename.lower().endswith('.pdf') %}
 <!-- Full receipt viewer -->
 <div class="modal fade" id="receiptPreviewModal" tabindex="-1" aria-labelledby="receiptPreviewModalLabel" aria-hidden="true">
     <div class="modal-dialog modal-dialog-scrollable modal-fullscreen-md-down modal-lg">
@@ -420,6 +466,15 @@ document.addEventListener('DOMContentLoaded', function () {
         }).finally(() => { window.location.href = {{ url_for('index')|tojson }}; });
     };
 
+    const saveActionInput = $('saveActionInput');
+    const saveAnotherBtn = $('saveAnotherBtn');
+    if (saveAnotherBtn && saveActionInput) {
+        saveAnotherBtn.addEventListener('click', function () { saveActionInput.value = 'another'; });
+    }
+    if ($('saveBtn') && saveActionInput) {
+        $('saveBtn').addEventListener('click', function () { saveActionInput.value = 'save'; });
+    }
+
     form.addEventListener('submit', function (e) {
         if (dupBox && !dupBox.hasAttribute('data-confirmed')) {
             e.preventDefault();
@@ -429,6 +484,7 @@ document.addEventListener('DOMContentLoaded', function () {
         nameItems();
         const btn = $('saveBtn');
         btn.disabled = true;
+        if (saveAnotherBtn) saveAnotherBtn.disabled = true;
         btn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Saving…';
     });
 });

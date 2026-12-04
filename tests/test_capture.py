@@ -216,5 +216,5 @@ def test_blank_item_rows_are_ignored(client, db):
 
 def test_invalid_expense_is_not_saved(client, db):
     res = client.post('/save_expense', data=form(amount='0'))
-    assert res.status_code == 302
+    assert res.status_code == 200
     assert db('select count(*) from expenses')[0][0] == 0

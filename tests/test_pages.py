@@ -28,7 +28,7 @@ def seeded(add_expense):
 
 # ---- access control ---------------------------------------------------------------
 
-@pytest.mark.parametrize('path', ['/', '/expenses', '/capture', '/bulk_upload', '/locations', '/issues',
+@pytest.mark.parametrize('path', ['/', '/expenses', '/expenses/new', '/capture', '/bulk_upload', '/locations', '/issues',
                                   '/edit_expense/1', '/expense/1/items', '/export/csv', '/review/x.jpg'])
 def test_pages_require_login(anon, path):
     res = anon.get(path)
@@ -48,7 +48,7 @@ def test_wrong_password_is_rejected(A, client):
 
 # ---- pages render ----------------------------------------------------------------
 
-@pytest.mark.parametrize('path', ['/', '/expenses', '/capture', '/bulk_upload', '/locations', '/issues'])
+@pytest.mark.parametrize('path', ['/', '/expenses', '/expenses/new', '/capture', '/bulk_upload', '/locations', '/issues'])
 def test_pages_render_with_empty_database(client, path):
     assert client.get(path).status_code == 200
 
@@ -207,7 +207,8 @@ def test_delete_expense_removes_row_and_file(A, client, add_expense, db):
     path = os.path.join(A.app.config['UPLOAD_FOLDER'], 'gone.jpg')
     open(path, 'wb').write(b'x')
     eid = add_expense(receipt_filename='gone.jpg')
-    client.get(f'/delete_expense/{eid}')
+    assert client.get(f'/delete_expense/{eid}').status_code == 405
+    client.post(f'/delete_expense/{eid}')
     assert db('select count(*) from expenses')[0][0] == 0 and not os.path.exists(path)
 
 
@@ -228,7 +229,7 @@ def test_other_users_cannot_read_edit_or_delete_my_expenses(client, other_client
     assert 'AlicePrivate' not in other_client.get(f'/edit_expense/{eid}', follow_redirects=True).get_data(as_text=True)
     assert 'AlicePrivate' not in other_client.get(f'/expense/{eid}/items', follow_redirects=True).get_data(as_text=True)
     assert other_client.get(f'/get_expense_items/{eid}').get_json()['success'] is False
-    other_client.get(f'/delete_expense/{eid}')
+    other_client.post(f'/delete_expense/{eid}')
     other_client.post(f'/update_expense_field/{eid}', json={'field': 'merchant_name', 'value': 'Hacked'})
     item_id = db('select id from receipt_items')[0][0]
     assert other_client.post(f'/update_item/{item_id}', json={'field': 'price', 'value': 99}).status_code == 403
@@ -244,9 +245,8 @@ def test_update_expense_cannot_change_another_users_row(client, other_client, ad
     assert db('select merchant_name from expenses') == [('AlicePrivate',)]
 
 
-# ---- known defects, pinned so they are fixed on purpose (strict xfail flips when fixed) ----------
+# ---- security and integrity regressions ---------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason='known: update_expense deletes receipt_items before checking ownership')
 def test_update_expense_does_not_wipe_another_users_items(client, other_client, add_expense, db):
     eid = add_expense(items=[('Keep me', 5.0, 1)])
     other_client.post(f'/update_expense/{eid}', data={
@@ -254,22 +254,123 @@ def test_update_expense_does_not_wipe_another_users_items(client, other_client, 
     assert db('select description from receipt_items') == [('Keep me',)]
 
 
-@pytest.mark.xfail(strict=True, reason='known: /uploads/<file> is served without login')
 def test_uploads_require_login(A, anon):
     import os
     open(os.path.join(A.app.config['UPLOAD_FOLDER'], 'secret.jpg'), 'wb').write(b'x')
     assert anon.get('/uploads/secret.jpg').status_code in (302, 401, 403)
 
 
-@pytest.mark.xfail(strict=True, reason='known: foreign keys are off, so deleting an expense orphans its items')
+def test_uploads_block_other_users_saved_receipt(A, client, other_client, add_expense):
+    import os
+    open(os.path.join(A.app.config['UPLOAD_FOLDER'], 'alice_only.jpg'), 'wb').write(b'x')
+    add_expense(user_id=1, receipt_filename='alice_only.jpg')
+    assert client.get('/uploads/alice_only.jpg').status_code == 200
+    assert other_client.get('/uploads/alice_only.jpg').status_code == 403
+
+
 def test_deleting_an_expense_removes_its_items(client, add_expense, db):
     eid = add_expense(items=[('x', 1.0, 1)])
-    client.get(f'/delete_expense/{eid}')
+    client.post(f'/delete_expense/{eid}')
     assert db('select count(*) from receipt_items')[0][0] == 0
 
 
-@pytest.mark.xfail(strict=True, reason='known: login redirects to any ?next= URL (open redirect)')
 def test_login_does_not_redirect_offsite(A, client):
     fresh = A.app.test_client()
     res = fresh.post('/login?next=https://evil.example/', data={'username': 'alice', 'password': 'secret1'})
     assert 'evil.example' not in res.headers.get('Location', '')
+
+
+# ---- manual expense entry & documentation -------------------------------------------------------
+
+def test_manual_expense_without_receipt_and_no_receipt_badge(client, db):
+    res = client.post('/expenses/new', data={
+        'merchant_name': 'Metro Pawn',
+        'amount': '125.00',
+        'date': '2026-11-10',
+        'category': 'inventory',
+        'description': 'Cash buy at pawn shop, no receipt - vintage camera for resale',
+        'items_count': '1',
+        'item_0_description': 'Vintage Camera',
+        'item_0_price': '125.00',
+        'item_0_quantity': '1',
+        'save_action': 'save',
+    })
+    assert res.status_code == 302 and '/expenses' in res.headers['Location']
+    row = db('select merchant_name, amount, receipt_filename, description from expenses')[0]
+    assert row[0] == 'Metro Pawn' and row[1] == 125.0 and row[2] is None and 'pawn shop' in row[3]
+    assert db('select description, price from receipt_items') == [('Vintage Camera', 125.0)]
+    assert 'No receipt' in client.get('/expenses').get_data(as_text=True)
+
+
+def test_manual_expense_save_and_add_another(client, db):
+    res = client.post('/expenses/new', data={
+        'merchant_name': 'Estate Sale',
+        'amount': '40.00',
+        'date': '2026-11-11',
+        'category': 'inventory',
+        'save_action': 'another',
+    })
+    assert res.status_code == 302 and res.headers['Location'].endswith('/expenses/new')
+    assert db('select count(*) from expenses')[0][0] == 1
+
+
+def test_manual_expense_with_optional_documentation_and_attach_later(A, client, add_expense, db):
+    import os
+    from conftest import make_jpeg
+    res = client.post('/expenses/new', content_type='multipart/form-data', data={
+        'merchant_name': 'Pawn & Loan',
+        'amount': '80.00',
+        'date': '2026-11-12',
+        'category': 'inventory',
+        'receipt_file': (io.BytesIO(make_jpeg()), 'item_photo.jpg'),
+    })
+    assert res.status_code == 302
+    fname = db('select receipt_filename from expenses')[0][0]
+    assert fname and fname.endswith('_item_photo.jpg')
+    assert os.path.exists(os.path.join(A.app.config['UPLOAD_FOLDER'], fname))
+
+    # Attach a PDF later to an expense that started with no receipt
+    eid = add_expense(merchant='Cash Vendor', amount=55.0, receipt_filename=None)
+    res2 = client.post(f'/update_expense/{eid}', content_type='multipart/form-data', data={
+        'merchant_name': 'Cash Vendor',
+        'amount': '55.00',
+        'date': '2026-10-01',
+        'category': 'inventory',
+        'receipt_file': (io.BytesIO(b'%PDF-1.4 test'), 'statement.pdf'),
+    })
+    assert res2.status_code == 302
+    pdf_name = db('select receipt_filename from expenses where id=?', eid)[0][0]
+    assert pdf_name and pdf_name.endswith('.pdf')
+    edit_html = client.get(f'/edit_expense/{eid}').get_data(as_text=True)
+    assert 'Open PDF' in edit_html
+
+
+def test_manual_expense_validation_error_preserves_input(client, db):
+    res = client.post('/expenses/new', data={
+        'merchant_name': 'Keep My Typed Merchant',
+        'amount': '',
+        'date': '2026-11-12',
+        'category': 'inventory',
+    })
+    assert res.status_code == 200
+    assert 'Keep My Typed Merchant' in res.get_data(as_text=True)
+    assert db('select count(*) from expenses')[0][0] == 0
+
+
+def test_reprocess_without_receipt_does_not_crash(client, add_expense):
+    eid = add_expense(merchant='No File Shop', receipt_filename=None)
+    res = client.post(f'/reprocess_expense/{eid}', follow_redirects=True)
+    assert res.status_code == 200
+    assert 'No receipt file is attached' in res.get_data(as_text=True)
+
+
+def test_csv_export_includes_tax_columns_and_receipt_status(client, add_expense):
+    add_expense(merchant='With Receipt', amount=108.25, subtotal=100.0, tax_amount=8.25,
+                discount_amount=0.0, receipt_filename='r1.jpg')
+    add_expense(merchant='Pawn Cash', amount=50.0, subtotal=50.0, tax_amount=0.0,
+                discount_amount=0.0, receipt_filename=None)
+    body = client.get('/export/csv').get_data(as_text=True)
+    header = body.splitlines()[0]
+    assert 'subtotal' in header and 'tax_amount' in header and 'has_receipt' in header
+    assert 'Total Tax:,$8.25' in body
+    assert 'Expenses Without Receipt:,1' in body

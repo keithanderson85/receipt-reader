@@ -2,7 +2,8 @@ import os
 import sqlite3
 import hashlib
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date
+from urllib.parse import urlparse
 from flask import Flask, render_template, request, redirect, url_for, flash, send_file, jsonify, session, send_from_directory, g
 from dotenv import load_dotenv
 
@@ -131,7 +132,7 @@ class ExpenseForm(FlaskForm):
     location = StringField('Location (City, State)', validators=[Optional()])
     address = StringField('Full Address', validators=[Optional()])
     amount = FloatField('Amount', validators=[DataRequired(), NumberRange(min=0.01)])
-    date = DateField('Date', validators=[DataRequired()], default=datetime.now().date())
+    date = DateField('Date', validators=[DataRequired()], default=date.today)
     category = SelectField('Category', choices=EXPENSE_CATEGORIES, validators=[DataRequired()])
     subtotal = FloatField('Subtotal', validators=[Optional(), NumberRange(min=0)])
     tax_amount = FloatField('Tax Amount', validators=[Optional(), NumberRange(min=0)])
@@ -310,7 +311,7 @@ def init_db():
             pass
     conn.commit()
 
-    # Update subtotals for all expenses based on actual item quantities
+    # Backfill missing subtotals for expenses based on actual item quantities
     try:
         cursor.execute('''
             UPDATE expenses 
@@ -319,13 +320,12 @@ def init_db():
                 FROM receipt_items ri 
                 WHERE ri.expense_id = expenses.id
             )
-            WHERE id IN (
+            WHERE subtotal IS NULL AND id IN (
                 SELECT DISTINCT expense_id 
                 FROM receipt_items
             )
         ''')
         conn.commit()
-        print("Updated subtotals for all expenses based on item quantities")
     except sqlite3.Error as e:
         print(f"Error updating subtotals: {e}")
         pass
@@ -598,6 +598,14 @@ def offline_page():
     return render_template('offline.html')
 
 
+def is_safe_redirect_url(target):
+    """Allow only relative in-app redirect paths (blocks open redirects)."""
+    if not target or not target.startswith('/') or target.startswith('//'):
+        return False
+    parsed = urlparse(target)
+    return not parsed.scheme and not parsed.netloc
+
+
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     if current_user.is_authenticated:
@@ -616,7 +624,7 @@ def login():
             login_user(user, remember=form.remember.data)
             flash('Logged in successfully!', 'success')
             next_page = request.args.get('next')
-            return redirect(next_page) if next_page else redirect(url_for('index'))
+            return redirect(next_page) if is_safe_redirect_url(next_page) else redirect(url_for('index'))
         else:
             flash('Invalid username or password.', 'error')
     
@@ -1611,25 +1619,205 @@ def review_receipt(filename):
                          locations=locations,
                          filename=filename)
 
+ALLOWED_DOC_EXTENSIONS = {'jpg', 'jpeg', 'png', 'webp', 'pdf'}
+
+
+def _load_user_locations(user_id):
+    conn = sqlite3.connect('receipts.db')
+    try:
+        rows = conn.execute(
+            'SELECT name, address, category FROM locations WHERE user_id = ? ORDER BY name ASC',
+            (user_id,)
+        ).fetchall()
+    finally:
+        conn.close()
+    return [{'name': r[0], 'address': r[1], 'category': r[2]} for r in rows]
+
+
+def _extract_items_from_form(form_data):
+    """Parse item_<i>_* fields submitted from edit_expense.html."""
+    items = []
+    items_count = form_data.get('items_count')
+    if not items_count:
+        return items
+    try:
+        count = int(items_count)
+    except (ValueError, TypeError):
+        return items
+    for i in range(max(0, count)):
+        sku = (form_data.get(f'item_{i}_sku') or '').strip() or None
+        description = (form_data.get(f'item_{i}_description') or '').strip()
+        price = (form_data.get(f'item_{i}_price') or '').strip()
+        quantity = (form_data.get(f'item_{i}_quantity') or '1').strip()
+        raw_line = form_data.get(f'item_{i}_raw_line')
+        if description and price != '':
+            try:
+                items.append({
+                    'sku': sku,
+                    'description': description,
+                    'price': float(price),
+                    'quantity': int(quantity) if quantity else 1,
+                    'raw_line': raw_line,
+                })
+            except ValueError:
+                continue
+    return items
+
+
+def _save_expense_items(cursor, expense_id, items):
+    for item in items:
+        cursor.execute('''
+            INSERT INTO receipt_items (expense_id, sku, description, price, quantity, raw_line)
+            VALUES (?, ?, ?, ?, ?, ?)
+        ''', (
+            expense_id,
+            item['sku'],
+            item['description'],
+            item['price'],
+            item['quantity'],
+            item['raw_line'],
+        ))
+
+
+def _save_optional_receipt_upload(file_storage):
+    """Save an optional receipt/documentation upload. Returns (filename, file_hash, error)."""
+    if not file_storage or not file_storage.filename:
+        return None, None, None
+    original = secure_filename(file_storage.filename)
+    ext = os.path.splitext(original)[1].lstrip('.').lower()
+    if ext not in ALLOWED_DOC_EXTENSIONS:
+        return None, None, 'Unsupported file type. Please upload a JPG, PNG, WEBP, or PDF file.'
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    unique_name = f"{timestamp}_{uuid.uuid4().hex[:6]}_{original}"
+    filepath = os.path.join(app.config['UPLOAD_FOLDER'], unique_name)
+    file_storage.save(filepath)
+    return unique_name, calculate_file_hash(filepath), None
+
+
+def _form_to_ocr_result(form, items, raw_text=None):
+    """Build template-compatible dict from submitted form values so errors never wipe user input."""
+    date_val = form.date.data.isoformat() if form.date.data else (request.form.get('date') or '')
+    return {
+        'merchant_name': form.merchant_name.data or '',
+        'location': form.location.data or '',
+        'address': form.address.data or '',
+        'amount': form.amount.data if form.amount.data is not None else request.form.get('amount', ''),
+        'date': date_val,
+        'subtotal': form.subtotal.data if form.subtotal.data is not None else request.form.get('subtotal', ''),
+        'tax_amount': form.tax_amount.data if form.tax_amount.data is not None else request.form.get('tax_amount', ''),
+        'discount_amount': form.discount_amount.data if form.discount_amount.data is not None else request.form.get('discount_amount', ''),
+        'tax_rate': form.tax_rate.data if form.tax_rate.data is not None else request.form.get('tax_rate', ''),
+        'raw_text': raw_text or form.raw_json.data,
+        'items': items,
+    }
+
+
+@app.route('/expenses/new', methods=['GET', 'POST'])
+@login_required
+def new_expense():
+    """Manually add an expense, with optional receipt or documentation upload."""
+    form = ExpenseForm()
+    locations = _load_user_locations(current_user.id)
+
+    if request.method == 'POST':
+        items = _extract_items_from_form(request.form)
+        if form.validate_on_submit():
+            doc_filename, doc_hash, upload_err = _save_optional_receipt_upload(request.files.get('receipt_file'))
+            if upload_err:
+                flash(upload_err, 'error')
+                return render_template(
+                    'edit_expense.html',
+                    form=form,
+                    ocr_result=_form_to_ocr_result(form, items),
+                    locations=locations,
+                    filename=None,
+                    editing=False,
+                    manual=True,
+                )
+
+            subtotal_value = form.subtotal.data if form.subtotal.data is not None else None
+            tax_amount_value = form.tax_amount.data if form.tax_amount.data is not None else None
+            discount_amount = form.discount_amount.data if form.discount_amount.data is not None else 0
+            tax_rate_value = form.tax_rate.data if form.tax_rate.data is not None else None
+
+            conn = sqlite3.connect('receipts.db')
+            cursor = conn.cursor()
+            cursor.execute('''
+                INSERT INTO expenses (
+                    user_id, merchant_name, location, address, amount, date, category,
+                    description, receipt_filename, file_hash, subtotal, tax_amount,
+                    discount_amount, tax_rate, raw_json
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                current_user.id,
+                form.merchant_name.data.strip(),
+                (form.location.data or '').strip() or None,
+                (form.address.data or '').strip() or None,
+                form.amount.data,
+                form.date.data,
+                form.category.data,
+                (form.description.data or '').strip() or None,
+                doc_filename,
+                doc_hash,
+                subtotal_value,
+                tax_amount_value,
+                discount_amount,
+                tax_rate_value,
+                None,
+            ))
+            expense_id = cursor.lastrowid
+            _save_expense_items(cursor, expense_id, items)
+            conn.commit()
+            conn.close()
+
+            if request.form.get('save_action') == 'another':
+                flash('Expense saved! Ready for the next one.', 'success')
+                return redirect(url_for('new_expense'))
+
+            flash('Expense saved successfully!', 'success')
+            return redirect(url_for('view_expenses'))
+
+        flash('Please check the highlighted fields below.', 'error')
+        return render_template(
+            'edit_expense.html',
+            form=form,
+            ocr_result=_form_to_ocr_result(form, items),
+            locations=locations,
+            filename=None,
+            editing=False,
+            manual=True,
+        )
+
+    return render_template(
+        'edit_expense.html',
+        form=form,
+        ocr_result={'date': date.today().isoformat(), 'items': []},
+        locations=locations,
+        filename=None,
+        editing=False,
+        manual=True,
+    )
+
+
 @app.route('/save_expense', methods=['POST'])
 @login_required
 def save_expense():
     """Save expense to database."""
     form = ExpenseForm()
+    items = _extract_items_from_form(request.form)
+    filename = (request.form.get('filename') or '').strip() or None
     
     if form.validate_on_submit():
-        filename = request.form.get('filename')
-        
         conn = sqlite3.connect('receipts.db')
         cursor = conn.cursor()
         
         # Get file hash from form data
-        file_hash = request.form.get('file_hash')
+        file_hash = (request.form.get('file_hash') or '').strip() or None
         
         # Check if this was a PDF that was converted to an image
-        processed_filename = request.form.get('processed_filename')
+        processed_filename = (request.form.get('processed_filename') or '').strip() or None
         if processed_filename:
-            # Use the converted image filename instead of the original PDF filename
             actual_filename = processed_filename
             print(f"Using converted image filename: {actual_filename} (original: {filename})")
         else:
@@ -1663,48 +1851,12 @@ def save_expense():
         ))
         
         expense_id = cursor.lastrowid
-        
-        # Save individual items if they exist
-        items_count = request.form.get('items_count')
-        if items_count:
-            try:
-                items_count = int(items_count)
-                print(f"DEBUG: Processing {items_count} items")  # Debug print
-                
-                for i in range(items_count):
-                    sku = request.form.get(f'item_{i}_sku') or None
-                    description = request.form.get(f'item_{i}_description')
-                    price = request.form.get(f'item_{i}_price')
-                    quantity = request.form.get(f'item_{i}_quantity') or 1
-                    raw_line = request.form.get(f'item_{i}_raw_line')
-                    
-                    if description and price:  # Only save if we have essential data
-                        try:
-                            price_float = float(price)
-                            quantity_int = int(quantity)
-                            cursor.execute('''
-                                INSERT INTO receipt_items (expense_id, sku, description, price, quantity, raw_line)
-                                VALUES (?, ?, ?, ?, ?, ?)
-                            ''', (
-                                expense_id,
-                                sku if sku else None,
-                                description,
-                                price_float,
-                                quantity_int,
-                                raw_line
-                            ))
-                            print(f"DEBUG: Saved item {i+1}: {description} - ${price_float}")
-                        except ValueError:
-                            print(f"WARNING: Invalid price for item {i+1}: {price}")
-                            continue
-                            
-            except (ValueError, TypeError) as e:
-                print(f"ERROR: Failed to process items: {e}")
-                flash(f'Warning: Individual items could not be saved. Error: {str(e)}', 'warning')
+        _save_expense_items(cursor, expense_id, items)
         
         conn.commit()
         conn.close()
-        discard_staged_ocr(filename)
+        if filename:
+            discard_staged_ocr(filename)
         scan_id = request.form.get('scan_id')
         if scan_id and scan_store.get_scan(scan_id, current_user.id):
             scan_store.update_scan(scan_id, status='saved', expense_id=expense_id)
@@ -1713,7 +1865,15 @@ def save_expense():
         return redirect(url_for('index'))
     
     flash('Error saving expense. Please check the form.', 'error')
-    return redirect(url_for('index'))
+    return render_template(
+        'edit_expense.html',
+        form=form,
+        ocr_result=_form_to_ocr_result(form, items),
+        locations=_load_user_locations(current_user.id),
+        filename=filename,
+        editing=False,
+        manual=not bool(filename),
+    )
 
 # ---- spending by store / city ---------------------------------------------------------------------
 
@@ -2155,7 +2315,11 @@ def export_expenses(format):
     conn = sqlite3.connect('receipts.db')
     
     # Build query (always filter by current user)
-    query = 'SELECT merchant_name, amount, date, category, description, location, address FROM expenses WHERE user_id = ?'
+    query = (
+        'SELECT merchant_name, amount, date, category, subtotal, tax_amount, discount_amount, '
+        'description, location, address, receipt_filename '
+        'FROM expenses WHERE user_id = ?'
+    )
     params = [current_user.id]
     conditions = []
     
@@ -2205,8 +2369,16 @@ def export_expenses(format):
         flash('No expenses found for the selected criteria.', 'warning')
         return redirect(url_for('view_expenses'))
     
+    # Mark whether each row has a receipt/documentation file attached
+    has_receipt_series = df['receipt_filename'].fillna('').astype(str).str.strip().ne('')
+    df.insert(df.columns.get_loc('receipt_filename'), 'has_receipt', has_receipt_series.map({True: 'Yes', False: 'No'}))
+
     # Create summary
-    total_amount = df['amount'].sum()
+    total_amount = pd.to_numeric(df['amount'], errors='coerce').fillna(0).sum()
+    total_subtotal = pd.to_numeric(df['subtotal'], errors='coerce').fillna(0).sum()
+    total_tax = pd.to_numeric(df['tax_amount'], errors='coerce').fillna(0).sum()
+    total_discount = pd.to_numeric(df['discount_amount'], errors='coerce').fillna(0).sum()
+    missing_receipt_count = int((~has_receipt_series).sum())
     category_summary = df.groupby('category')['amount'].sum().to_dict()
     
     # Add summary rows, padded to however many columns the export has
@@ -2217,6 +2389,10 @@ def export_expenses(format):
         pad(),
         pad('SUMMARY'),
         pad('Total Amount:', f'${total_amount:.2f}'),
+        pad('Total Subtotal:', f'${total_subtotal:.2f}'),
+        pad('Total Tax:', f'${total_tax:.2f}'),
+        pad('Total Discount:', f'${total_discount:.2f}'),
+        pad('Expenses Without Receipt:', str(missing_receipt_count)),
         pad(),
         pad('Category Breakdown:'),
     ]
@@ -2279,14 +2455,20 @@ def export_expenses(format):
         download_name=filename
     )
 
-@app.route('/delete_expense/<int:expense_id>')
+@app.route('/delete_expense/<int:expense_id>', methods=['POST'])
 @login_required
 def delete_expense(expense_id):
     """Delete an expense and its associated receipt file."""
-    next_page = request.args.get('next')
-    issue_filter = request.args.get('issue')
+    csrf_form = FlaskForm()
+    if not csrf_form.validate_on_submit():
+        flash('Invalid delete request. Please try again.', 'error')
+        return redirect(url_for('view_expenses'))
+
+    next_page = request.form.get('next') or request.args.get('next')
+    issue_filter = request.form.get('issue') or request.args.get('issue')
 
     conn = sqlite3.connect('receipts.db')
+    conn.execute('PRAGMA foreign_keys = ON')
     cursor = conn.cursor()
     
     # Get the receipt filename before deletion (ensure it belongs to current user)
@@ -2296,7 +2478,7 @@ def delete_expense(expense_id):
     if result:
         filename = result[0]
         
-        # Delete from database
+        # Delete from database (PRAGMA foreign_keys cascades to receipt_items)
         cursor.execute('DELETE FROM expenses WHERE id = ? AND user_id = ?', (expense_id, current_user.id))
         conn.commit()
         
@@ -2321,8 +2503,18 @@ def delete_expense(expense_id):
     return redirect(url_for('view_expenses'))
 
 @app.route('/uploads/<filename>')
+@login_required
 def uploaded_file(filename):
-    """Serve uploaded receipt images."""
+    """Serve uploaded receipt images (requires login; blocks other users' saved receipts)."""
+    conn = sqlite3.connect('receipts.db')
+    try:
+        owners = [r[0] for r in conn.execute(
+            'SELECT DISTINCT user_id FROM expenses WHERE receipt_filename = ?', (filename,)
+        ).fetchall()]
+    finally:
+        conn.close()
+    if owners and current_user.id not in owners:
+        return "Forbidden", 403
     try:
         return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
     except Exception as e:
@@ -2545,6 +2737,10 @@ def reprocess_expense(expense_id):
         return redirect(url_for('view_expenses'))
 
     filename = expense[0]
+    if not filename:
+        flash('No receipt file is attached to this expense.', 'warning')
+        return redirect(url_for('edit_expense', expense_id=expense_id))
+
     filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
     
     if not os.path.exists(filepath):
@@ -2596,21 +2792,50 @@ def reprocess_expense(expense_id):
 def update_expense(expense_id):
     """Update an existing expense."""
     form = ExpenseForm()
-    
+    items = _extract_items_from_form(request.form)
+
+    conn = sqlite3.connect('receipts.db')
+    cursor = conn.cursor()
+    cursor.execute(
+        'SELECT id, receipt_filename, file_hash, raw_json FROM expenses WHERE id = ? AND user_id = ?',
+        (expense_id, current_user.id)
+    )
+    existing = cursor.fetchone()
+    if not existing:
+        conn.close()
+        flash('Expense not found!', 'error')
+        return redirect(url_for('view_expenses'))
+
+    existing_filename, existing_hash, existing_raw_json = existing[1], existing[2], existing[3]
+
     if form.validate_on_submit():
-        conn = sqlite3.connect('receipts.db')
-        cursor = conn.cursor()
-        
+        new_filename, new_hash, upload_err = _save_optional_receipt_upload(request.files.get('receipt_file'))
+        if upload_err:
+            conn.close()
+            flash(upload_err, 'error')
+            return render_template(
+                'edit_expense.html',
+                form=form,
+                ocr_result=_form_to_ocr_result(form, items, raw_text=existing_raw_json),
+                locations=_load_user_locations(current_user.id),
+                filename=existing_filename,
+                expense_id=expense_id,
+                editing=True,
+            )
+
+        final_filename = new_filename if new_filename else existing_filename
+        final_hash = new_hash if new_filename else existing_hash
+
         subtotal_value = form.subtotal.data if form.subtotal.data is not None else None
         tax_amount_value = form.tax_amount.data if form.tax_amount.data is not None else None
         discount_amount = form.discount_amount.data if form.discount_amount.data is not None else 0
         tax_rate_value = form.tax_rate.data if form.tax_rate.data is not None else None
 
-        # Update the main expense (ensure it belongs to current user)
         cursor.execute('''
             UPDATE expenses 
             SET merchant_name = ?, location = ?, address = ?, amount = ?, date = ?, category = ?, description = ?,
-                subtotal = ?, tax_amount = ?, discount_amount = ?, tax_rate = ?
+                subtotal = ?, tax_amount = ?, discount_amount = ?, tax_rate = ?,
+                receipt_filename = ?, file_hash = ?
             WHERE id = ? AND user_id = ?
         ''', (
             form.merchant_name.data,
@@ -2624,55 +2849,42 @@ def update_expense(expense_id):
             tax_amount_value,
             discount_amount,
             tax_rate_value,
+            final_filename,
+            final_hash,
             expense_id,
             current_user.id
         ))
         
-        # Delete existing items and re-add (simpler than updating)
+        # Ownership was verified above; now replace items for this expense
         cursor.execute('DELETE FROM receipt_items WHERE expense_id = ?', (expense_id,))
-        
-        # Save individual items if they exist
-        items_count = request.form.get('items_count')
-        if items_count:
-            try:
-                items_count = int(items_count)
-                
-                for i in range(items_count):
-                    sku = request.form.get(f'item_{i}_sku') or None
-                    description = request.form.get(f'item_{i}_description')
-                    price = request.form.get(f'item_{i}_price')
-                    quantity = request.form.get(f'item_{i}_quantity') or 1
-                    raw_line = request.form.get(f'item_{i}_raw_line')
-                    
-                    if description and price:  # Only save if we have essential data
-                        try:
-                            price_float = float(price)
-                            quantity_int = int(quantity)
-                            cursor.execute('''
-                                INSERT INTO receipt_items (expense_id, sku, description, price, quantity, raw_line)
-                                VALUES (?, ?, ?, ?, ?, ?)
-                            ''', (
-                                expense_id,
-                                sku if sku else None,
-                                description,
-                                price_float,
-                                quantity_int,
-                                raw_line
-                            ))
-                        except ValueError:
-                            continue
-                            
-            except (ValueError, TypeError) as e:
-                flash(f'Warning: Individual items could not be updated. Error: {str(e)}', 'warning')
+        _save_expense_items(cursor, expense_id, items)
         
         conn.commit()
         conn.close()
+
+        # Remove replaced file from disk if a new one was uploaded
+        if new_filename and existing_filename and existing_filename != new_filename:
+            old_path = os.path.join(app.config['UPLOAD_FOLDER'], existing_filename)
+            if os.path.exists(old_path):
+                try:
+                    os.remove(old_path)
+                except OSError:
+                    pass
         
         flash('Expense updated successfully!', 'success')
         return redirect(url_for('view_expenses'))
     
-    flash('Error updating expense. Please check the form.', 'error')
-    return redirect(url_for('view_expenses'))
+    conn.close()
+    flash('Error updating expense. Please check the highlighted fields.', 'error')
+    return render_template(
+        'edit_expense.html',
+        form=form,
+        ocr_result=_form_to_ocr_result(form, items, raw_text=existing_raw_json),
+        locations=_load_user_locations(current_user.id),
+        filename=existing_filename,
+        expense_id=expense_id,
+        editing=True,
+    )
 
 @app.route('/update_expense_field/<int:expense_id>', methods=['POST'])
 @login_required
@@ -3296,7 +3508,8 @@ def issue_dashboard():
         duplicates=duplicate_groups,
         invalid_amounts=invalid_amounts,
         missing_categories=missing_categories,
-        issue_counts=issue_counts
+        issue_counts=issue_counts,
+        csrf_form=FlaskForm()
     )
 
 @app.route('/get_expense_items/<int:expense_id>')

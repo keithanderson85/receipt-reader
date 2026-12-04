@@ -18,16 +18,21 @@
 
 <div class="d-flex justify-content-between align-items-center mb-3">
     <h1 class="h3 fw-bold mb-0" style="letter-spacing:-.03em;">Expenses</h1>
-    <div class="dropdown">
-        <button class="btn btn-outline-secondary btn-sm" type="button" data-bs-toggle="dropdown" aria-label="Export and sync">
-            <i class="bi bi-download me-1"></i> Export
-        </button>
-        <ul class="dropdown-menu dropdown-menu-end">
-            <li><a class="dropdown-item" href="{{ url_for('export_expenses', format='excel', **export_args) }}"><i class="bi bi-file-earmark-excel text-success me-2"></i>Excel{% if sheet_filters or current_year or current_search %} (filtered){% endif %}</a></li>
-            <li><a class="dropdown-item" href="{{ url_for('export_expenses', format='csv', **export_args) }}"><i class="bi bi-file-earmark-text me-2"></i>CSV{% if sheet_filters or current_year or current_search %} (filtered){% endif %}</a></li>
-            <li><hr class="dropdown-divider"></li>
-            <li><button class="dropdown-item" type="button" id="pushAllBtn" onclick="pushAllToDashboard()"><i class="bi bi-send me-2"></i>Sync to dashboard</button></li>
-        </ul>
+    <div class="d-flex gap-2">
+        <a href="{{ url_for('new_expense') }}" class="btn btn-primary btn-sm">
+            <i class="bi bi-plus-lg me-1"></i> Add
+        </a>
+        <div class="dropdown">
+            <button class="btn btn-outline-secondary btn-sm" type="button" data-bs-toggle="dropdown" aria-label="Export and sync">
+                <i class="bi bi-download me-1"></i> Export
+            </button>
+            <ul class="dropdown-menu dropdown-menu-end">
+                <li><a class="dropdown-item" href="{{ url_for('export_expenses', format='excel', **export_args) }}"><i class="bi bi-file-earmark-excel text-success me-2"></i>Excel{% if sheet_filters or current_year or current_search %} (filtered){% endif %}</a></li>
+                <li><a class="dropdown-item" href="{{ url_for('export_expenses', format='csv', **export_args) }}"><i class="bi bi-file-earmark-text me-2"></i>CSV{% if sheet_filters or current_year or current_search %} (filtered){% endif %}</a></li>
+                <li><hr class="dropdown-divider"></li>
+                <li><button class="dropdown-item" type="button" id="pushAllBtn" onclick="pushAllToDashboard()"><i class="bi bi-send me-2"></i>Sync to dashboard</button></li>
+            </ul>
+        </div>
     </div>
 </div>
 
@@ -82,6 +87,7 @@
                 <span>{{ e[3] }}</span>
                 {% if e[13] %}<span><i class="bi bi-list-ul"></i> {{ e[13] }} item{{ '' if e[13] == 1 else 's' }}</span>{% endif %}
                 {% if e[11] %}<span class="text-truncate"><i class="bi bi-geo-alt"></i> {{ e[11] }}</span>{% endif %}
+                {% if not e[6] %}<span class="text-muted"><i class="bi bi-file-earmark-x"></i> No receipt</span>{% endif %}
             </div>
         </span>
         <span class="row-amount">${{ "{:,.2f}".format(e[2]) }}</span>
@@ -93,7 +99,10 @@
     <i class="bi bi-receipt"></i>
     <h5>No expenses found</h5>
     <p class="mb-3">{% if sheet_filters or current_search or current_year %}Try adjusting or clearing your filters.{% else %}Scan your first receipt to get started.{% endif %}</p>
-    <a href="{{ url_for('capture_page') }}" class="btn btn-success"><i class="bi bi-camera-fill me-1"></i> New receipt</a>
+    <div class="d-flex justify-content-center gap-2">
+        <a href="{{ url_for('capture_page') }}" class="btn btn-success"><i class="bi bi-camera-fill me-1"></i> New receipt</a>
+        <a href="{{ url_for('new_expense') }}" class="btn btn-outline-primary"><i class="bi bi-pencil-square me-1"></i> Add manually</a>
+    </div>
 </div></div>
 {% endif %}
 
