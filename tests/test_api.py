@@ -32,6 +32,7 @@ def test_lists_expenses_with_stable_ids_and_filters(api, client, add_expense):
     e = body['expenses'][0]
     assert e['id'] == a and e['merchant_name'] == 'Metro Pawn' and e['date'] == '2026-01-02'
     assert e['has_receipt'] is True and e['item_count'] == 1
+    assert e['address'] == '1 Main St' and e['location'] == 'Reno, NV'   # the audit app resolves store numbers from address
     assert e['url'].endswith(f'/edit_expense/{a}')
     assert 'receipt_filename' not in e
 
