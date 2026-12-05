@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import hashlib
+import hmac
 import uuid
 from datetime import datetime, timedelta, date
 from urllib.parse import urlparse
@@ -1789,10 +1790,31 @@ def new_expense():
             manual=True,
         )
 
+    # Optional prefill from a link, e.g. the COGS audit app's "add a receipt for this charge":
+    # /expenses/new?merchant=...&amount=...&date=YYYY-MM-DD&category=inventory&description=...
+    prefill = {'date': date.today().isoformat(), 'items': []}
+    merchant = (request.args.get('merchant') or '').strip()[:100]
+    if merchant:
+        prefill['merchant_name'] = merchant
+    try:
+        amount = round(abs(float(request.args.get('amount', ''))), 2)
+        if amount:
+            prefill['amount'] = f'{amount:.2f}'
+    except ValueError:
+        pass
+    try:
+        prefill['date'] = date.fromisoformat(request.args.get('date', '')).isoformat()
+    except ValueError:
+        pass
+    if request.args.get('category') in dict(EXPENSE_CATEGORIES):
+        form.category.data = request.args['category']
+    if request.args.get('description'):
+        form.description.data = request.args['description'].strip()[:500]
+
     return render_template(
         'edit_expense.html',
         form=form,
-        ocr_result={'date': date.today().isoformat(), 'items': []},
+        ocr_result=prefill,
         locations=locations,
         filename=None,
         editing=False,
@@ -3957,6 +3979,116 @@ def save_item_changes(expense_id):
     except Exception as e:
         app.logger.error(f"Error saving item changes: {str(e)}")
         return jsonify({'success': False, 'error': str(e)})
+
+
+# ---------------------------------------------------------------------------
+# Read-only API for other local apps (the COGS audit app pulls receipts from here
+# to match them against bank/card statements).
+#   Auth: header  X-API-Key: <AUDIT_API_KEY>   (API is off while AUDIT_API_KEY is unset)
+#   Whose receipts: AUDIT_API_USER (a username); may be left unset when there is one user.
+# ---------------------------------------------------------------------------
+
+def _api_user_id():
+    """The user the API key acts for, or an error response tuple."""
+    expected = os.getenv('AUDIT_API_KEY', '')
+    given = request.headers.get('X-API-Key', '')
+    if not expected:
+        return None, (jsonify({'error': 'API disabled: AUDIT_API_KEY is not set'}), 503)
+    if not hmac.compare_digest(given.encode(), expected.encode()):
+        return None, (jsonify({'error': 'Unauthorized'}), 401)
+    conn = sqlite3.connect('receipts.db')
+    try:
+        username = os.getenv('AUDIT_API_USER', '').strip()
+        if username:
+            rows = conn.execute('SELECT id FROM users WHERE username = ?', (username,)).fetchall()
+        else:
+            rows = conn.execute('SELECT id FROM users').fetchall()
+    finally:
+        conn.close()
+    if len(rows) != 1:
+        msg = (f'AUDIT_API_USER {username!r} not found' if username
+               else 'More than one user: set AUDIT_API_USER to the username to share')
+        return None, (jsonify({'error': msg}), 503)
+    return rows[0][0], None
+
+
+def _api_expense_dict(row):
+    d = dict(row)
+    d['has_receipt'] = bool(d.pop('receipt_filename'))
+    d['url'] = url_for('edit_expense', expense_id=d['id'], _external=True)
+    return d
+
+
+_API_EXPENSE_SQL = (
+    'SELECT e.id, e.date, e.merchant_name, e.amount, e.subtotal, e.tax_amount, e.discount_amount, '
+    'e.category, e.description, e.location, e.address, e.receipt_filename, e.file_hash, e.created_at, '
+    '(SELECT COUNT(*) FROM receipt_items i WHERE i.expense_id = e.id) AS item_count '
+    'FROM expenses e WHERE e.user_id = ?'
+)
+
+
+@app.route('/api/v1/expenses')
+def api_list_expenses():
+    """List expenses. Filters: year, start_date, end_date (YYYY-MM-DD, inclusive),
+    category (comma-separated, e.g. inventory,equipment)."""
+    user_id, err = _api_user_id()
+    if err:
+        return err
+    sql, params = _API_EXPENSE_SQL, [user_id]
+    year = request.args.get('year', '').strip()
+    if year:
+        if not year.isdigit():
+            return jsonify({'error': 'year must be a number'}), 400
+        sql += ' AND strftime("%Y", e.date) = ?'
+        params.append(year)
+    for arg, op in (('start_date', '>='), ('end_date', '<=')):
+        value = request.args.get(arg, '').strip()
+        if value:
+            try:
+                params.append(date.fromisoformat(value).isoformat())
+            except ValueError:
+                return jsonify({'error': f'{arg} must be YYYY-MM-DD'}), 400
+            sql += f' AND e.date {op} ?'
+    categories = [c.strip() for c in request.args.get('category', '').split(',') if c.strip()]
+    if categories:
+        sql += f' AND e.category IN ({",".join("?" * len(categories))})'
+        params.extend(categories)
+    sql += ' ORDER BY e.date, e.id'
+
+    conn = sqlite3.connect('receipts.db')
+    conn.row_factory = sqlite3.Row
+    try:
+        expenses = [_api_expense_dict(r) for r in conn.execute(sql, params)]
+    finally:
+        conn.close()
+    return jsonify({
+        'count': len(expenses),
+        'total': round(sum(e['amount'] or 0 for e in expenses), 2),
+        'categories': [{'value': v, 'label': label} for v, label in EXPENSE_CATEGORIES],
+        'new_expense_url': url_for('new_expense', _external=True),
+        'expenses': expenses,
+    })
+
+
+@app.route('/api/v1/expenses/<int:expense_id>')
+def api_get_expense(expense_id):
+    """One expense with its line items."""
+    user_id, err = _api_user_id()
+    if err:
+        return err
+    conn = sqlite3.connect('receipts.db')
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute(_API_EXPENSE_SQL + ' AND e.id = ?', (user_id, expense_id)).fetchone()
+        if not row:
+            return jsonify({'error': 'Not found'}), 404
+        expense = _api_expense_dict(row)
+        expense['items'] = [dict(r) for r in conn.execute(
+            'SELECT description, sku, price, quantity FROM receipt_items WHERE expense_id = ? ORDER BY id',
+            (expense_id,))]
+    finally:
+        conn.close()
+    return jsonify(expense)
 
 
 @app.route('/api/push_receipt/<int:expense_id>', methods=['POST'])

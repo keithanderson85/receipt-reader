@@ -185,6 +185,31 @@ EXPENSE_CATEGORIES = [
 ]
 ```
 
+### Read-only API (for the COGS audit app)
+
+Other apps on this machine can read your expenses to match them against bank and card statements.
+The API is off until you set a key in `.env.prod` / `.env.dev` and rebuild the container:
+
+```
+AUDIT_API_KEY=some-long-random-string
+AUDIT_API_USER=your-username     # optional when the app has only one user
+```
+
+Every request sends the header `X-API-Key: <AUDIT_API_KEY>`.
+
+| Request | Returns |
+|---|---|
+| `GET /api/v1/expenses?year=2026&category=inventory` | `{count, total, categories, new_expense_url, expenses: [...]}` |
+| `GET /api/v1/expenses/<id>` | one expense plus its `items` |
+
+Filters: `year`, `start_date`, `end_date` (YYYY-MM-DD, inclusive), `category` (comma-separated).
+Each expense has: `id` (permanent, so use it as the link key), `date`, `merchant_name`, `amount`, `subtotal`,
+`tax_amount`, `discount_amount`, `category`, `description`, `location`, `address`, `has_receipt`,
+`file_hash`, `item_count`, `created_at`, and `url` (that receipt's page in this app).
+
+**Charge with no receipt?** Link to the manual entry form with the fields prefilled:
+`/expenses/new?merchant=EZ+Pawn&amount=45.50&date=2026-03-04&category=inventory&description=From+Chase+statement`
+
 ## 📊 Tax Season Features
 
 ### What the App Tracks for Taxes
