@@ -207,7 +207,7 @@ class ExpenseForm(FlaskForm):
     merchant_name = StringField('Merchant Name', validators=[DataRequired()])
     location = StringField('Location (City, State)', validators=[Optional()])
     address = StringField('Full Address', validators=[Optional()])
-    amount = FloatField('Amount (Paid Today)', validators=[InputRequired(), NumberRange(min=0)])
+    amount = FloatField('Amount (Total Paid / COGS)', validators=[InputRequired(), NumberRange(min=0)])
     date = DateField('Date', validators=[DataRequired()], default=date.today)
     category = SelectField('Category', choices=EXPENSE_CATEGORIES, validators=[DataRequired()])
     subtotal = FloatField('Subtotal', validators=[Optional(), NumberRange(min=0)])
@@ -4229,9 +4229,9 @@ def reanalyze_receipt(expense_id):
         print(f"Calculated subtotal from items: {calculated_subtotal}")
         final_subtotal = result.get('subtotal') if result.get('subtotal') is not None else calculated_subtotal
         
-        # Derive discount if not provided (accounting for store credit & prior payments)
+        # Derive discount if not provided (excluding store credit; amount already includes prior layaway payments)
         if (discount_amount is None or discount_amount == 0) and result.get('amount') is not None:
-            derived = round(final_subtotal + tax_amount - store_credit_used - prior_payments - float(result.get('amount', 0)), 2)
+            derived = round(final_subtotal + tax_amount - store_credit_used - float(result.get('amount', 0)), 2)
             if derived > 0.009:
                 discount_amount = derived
         

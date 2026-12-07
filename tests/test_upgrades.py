@@ -50,8 +50,10 @@ def test_ocr_extracts_discount_store_credit_prior_payments_and_notes(tmp_path, m
         'discount_amount': 24.75,
         'store_credit_used': 50.00,
         'prior_payments': 100.00,
+        # Even if OCR accidentally returns Paid Today ($150) instead of Total Out-of-Pocket ($250),
+        # process_receipt must include prior_payments ($100) in amount while excluding store_credit_used ($50).
         'amount': 150.00,
-        'payment_notes': 'Prior layaway $100.00 · Store points $50.00 · Visa *6699 $150.00',
+        'payment_notes': 'Prior layaway $100.00 · Rewards credit $50.00 · Visa *6699 $150.00',
         'items': [{'description': 'Guitar', 'price': 300.00, 'quantity': 1, 'sku': 'G1', 'discount': 0}],
     }
     monkeypatch.setattr(eng, 'call_openai_with_retry', lambda *a, **k: json.dumps(payload))
@@ -64,8 +66,8 @@ def test_ocr_extracts_discount_store_credit_prior_payments_and_notes(tmp_path, m
     assert res['discount_amount'] == 24.75  # must NOT be inflated by store_credit_used or prior_payments
     assert res['store_credit_used'] == 50.00
     assert res['prior_payments'] == 100.00
-    assert res['amount'] == 150.00
-    assert res['payment_notes'] == 'Prior layaway $100.00 · Store points $50.00 · Visa *6699 $150.00'
+    assert res['amount'] == 250.00  # includes $100 prior layaway, excludes $50 rewards credit
+    assert res['payment_notes'] == 'Prior layaway $100.00 · Rewards credit $50.00 · Visa *6699 $150.00'
 
 
 def test_settings_ui_updates_openrouter_model_and_key(A, client):
@@ -159,18 +161,19 @@ def test_batch_reprocess_locks_existing_date_by_default_and_preserves_id(A, clie
     assert cand['candidates'][0]['id'] == exp_id
 
     # Default (no keep_existing_date passed -> True) MUST preserve 2026-06-15
+    # And amount includes prior_payments ($100) + paid today ($150) = $250, excluding store_credit_used ($30) and discount ($20)
     res = client.post(f'/api/reprocess/{exp_id}', json={}).get_json()
     assert res['success'] is True
     assert res['id'] == exp_id
     assert res['date'] == '2026-06-15'
     assert res['date_locked'] is True
-    assert res['amount'] == 150.0
+    assert res['amount'] == 250.0
     assert res['store_credit_used'] == 30.0
     assert res['prior_payments'] == 100.0
     assert res['payment_notes'] == 'Prior layaway $100.00 · Store credit $30.00 · Cash $150.00'
 
     row = db('SELECT id, date, amount, discount_amount, store_credit_used, prior_payments, payment_notes FROM expenses WHERE id = ?', exp_id)[0]
-    assert row == (exp_id, '2026-06-15', 150.0, 20.0, 30.0, 100.0, 'Prior layaway $100.00 · Store credit $30.00 · Cash $150.00')
+    assert row == (exp_id, '2026-06-15', 250.0, 20.0, 30.0, 100.0, 'Prior layaway $100.00 · Store credit $30.00 · Cash $150.00')
 
     # Explicitly unchecking keep_existing_date allows date update
     res2 = client.post(f'/api/reprocess/{exp_id}', json={'keep_existing_date': False}).get_json()

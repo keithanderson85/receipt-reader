@@ -368,7 +368,7 @@ class ReceiptOCRGenAI:
 
 {"merchant_name": "store name", "amount": 15.99, "date": "YYYY-MM-DD"}
 
-- amount is the Paid Today amount actually charged to card/cash at the register today (after tax, discounts, store credit, and any prior layaway/deposit payments), as a number.
+- amount is the total out-of-pocket cost for the purchase (subtotal + tax - discounts - store/rewards credit). INCLUDE any previous layaway payments/deposits in amount (do NOT subtract prior layaway payments).
 - date is the transaction date.
 - If there are several images they are the top and the bottom of ONE receipt: combine them.
 - Use null for anything you cannot read. JSON only."""
@@ -510,11 +510,12 @@ Important extraction rules:
 4. subtotal is the sum of items BEFORE tax and before discounts/credits/prior payments.
 5. tax_amount must be the actual tax charged (0 for tax-exempt or thrift purchases).
 6. discount_amount is total markdowns, coupons, or promotional discounts (positive number, 0 if none). Do NOT lump store credit or prior layaway payments into discount_amount.
-7. store_credit_used is any store credit, trade-in credit, gift credit, or loyalty/reward points applied at checkout (positive number, 0 if none).
-8. prior_payments is any previous layaway payments, partial payments, or deposits already paid on earlier dates before today (positive number, 0 if none).
-9. amount MUST be "Paid Today" at the register — the actual amount charged to card/cash today:
-   amount = subtotal + tax_amount - discount_amount - store_credit_used - prior_payments
-10. payment_notes is a concise 1-line summary of how it was paid and any credits or layaways (e.g. "Prior layaway $100.00 · Store points $50.00 · Visa *6699 $150.00"), or null if not shown.
+7. store_credit_used is any store credit, rewards credit, or loyalty/reward points applied at checkout (e.g. Metro Pawn rewards credit; positive number, 0 if none). These are NOT counted in amount.
+8. prior_payments is any previous layaway payments, partial payments, or deposits already paid on earlier dates (e.g. Cash America / Super Pawn previous payment; positive number, 0 if none). Record this amount here AND still include it in amount below.
+9. amount MUST be the total out-of-pocket cost (COGS) — INCLUDING prior_payments (layaways/deposits), and EXCLUDING discount_amount and store_credit_used (rewards points):
+   amount = subtotal + tax_amount - discount_amount - store_credit_used
+   (Equivalently, amount = Paid Today + prior_payments.)
+10. payment_notes is a concise 1-line summary of how it was paid and any credits or layaways (e.g. "Prior layaway $100.00 · Rewards credit $50.00 · Visa *6699 $150.00"), or null if not shown.
 11. Return valid JSON only."""
 
             if is_multi_photo and send_individually:
@@ -663,13 +664,33 @@ MULTI-PHOTO RECEIPT: the {len(images_to_send)} images are consecutive photos, in
                     except ValueError:
                         pass
 
+            # Safeguard: if OCR returned only "Paid Today" (subtracting prior_payments) on a layaway receipt,
+            # add prior_payments back so `amount` always reflects total out-of-pocket cost (COGS).
+            if (
+                result.get('subtotal') is not None
+                and result.get('amount') is not None
+                and float(result.get('prior_payments') or 0) > 0
+            ):
+                try:
+                    sub_f = float(result['subtotal'])
+                    tax_f = float(result.get('tax_amount') or 0)
+                    disc_f = float(result.get('discount_amount') or 0)
+                    cred_f = float(result.get('store_credit_used') or 0)
+                    prior_f = float(result.get('prior_payments') or 0)
+                    amt_f = float(result['amount'])
+                    expected_total = round(sub_f + tax_f - disc_f - cred_f, 2)
+                    expected_paid_today = round(expected_total - prior_f, 2)
+                    if abs(amt_f - expected_paid_today) <= 0.02 and abs(amt_f - expected_total) > 0.02:
+                        result['amount'] = expected_total
+                except Exception:
+                    pass
+
             if (result.get('subtotal') is not None) and (result.get('amount') is not None):
                 try:
                     derived_discount = (
                         float(result['subtotal'])
                         + float(result['tax_amount'] or 0)
                         - float(result.get('store_credit_used') or 0)
-                        - float(result.get('prior_payments') or 0)
                     ) - float(result['amount'])
                     if derived_discount > float(result['discount_amount'] or 0) + 0.009:
                         result['discount_amount'] = round(derived_discount, 2)
