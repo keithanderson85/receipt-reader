@@ -2,6 +2,7 @@ import os
 import sqlite3
 import hashlib
 import hmac
+import mimetypes
 import uuid
 from datetime import datetime, timedelta, date
 from urllib.parse import urlparse
@@ -15,10 +16,10 @@ from flask_wtf.file import FileField, FileRequired, FileAllowed
 from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
 from flask_bcrypt import Bcrypt
 from wtforms import StringField, FloatField, DateField, SelectField, TextAreaField, SubmitField, PasswordField, HiddenField, BooleanField
-from wtforms.validators import DataRequired, NumberRange, Length, Optional
+from wtforms.validators import DataRequired, InputRequired, NumberRange, Length, Optional
 from werkzeug.utils import secure_filename
 import pandas as pd
-from receipt_ocr_genai import ReceiptOCRGenAI
+from receipt_ocr_genai import ReceiptOCRGenAI, DEFAULT_OPENROUTER_MODEL
 from receipt_crop import auto_crop_file
 from receipt_items import subtotal_note
 from store_resolver import StoreIndex, normalize_code
@@ -72,14 +73,88 @@ def request_entity_too_large(error):
     flash('Files too large! Total upload size must be under 100MB. Try uploading fewer files at once.', 'error')
     return redirect(url_for('bulk_upload_page')), 413
 
-# Initialize the receipt OCR with OpenAI Vision
-openai_api_key = os.getenv('OPENAI_API_KEY')
+def _get_app_setting(key, default=''):
+    """Read a persisted setting from app_settings (returns default if table/db doesn't exist yet)."""
+    if not os.path.exists('receipts.db'):
+        return default
+    conn = None
+    try:
+        conn = sqlite3.connect('receipts.db')
+        row = conn.execute('SELECT value FROM app_settings WHERE key = ?', (key,)).fetchone()
+        return row[0] if row and row[0] is not None else default
+    except sqlite3.Error:
+        return default
+    finally:
+        if conn:
+            conn.close()
+
+
+def _set_app_setting(key, value):
+    """Persist a setting to app_settings (empty string clears override)."""
+    conn = sqlite3.connect('receipts.db')
+    try:
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        cleaned = (value or '').strip()
+        if cleaned:
+            conn.execute(
+                'INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) '
+                'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP',
+                (key, cleaned),
+            )
+        else:
+            conn.execute('DELETE FROM app_settings WHERE key = ?', (key,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _get_ocr_settings():
+    """Return effective OCR settings (DB override > environment variable > default)."""
+    db_or_key = _get_app_setting('openrouter_api_key', '').strip()
+    env_or_key = (os.getenv('OPENROUTER_API_KEY') or '').strip()
+    db_or_model = _get_app_setting('openrouter_model', '').strip()
+    env_or_model = (os.getenv('OPENROUTER_MODEL') or '').strip()
+    env_oa_key = (os.getenv('OPENAI_API_KEY') or '').strip()
+
+    return {
+        'openrouter_api_key': db_or_key or env_or_key,
+        'openrouter_key_source': 'settings' if db_or_key else ('env' if env_or_key else 'none'),
+        'openrouter_model': db_or_model or env_or_model or DEFAULT_OPENROUTER_MODEL,
+        'openai_api_key': env_oa_key,
+    }
+
+
+def _configure_ocr_client():
+    """Configure the global receipt_ocr client from current settings."""
+    cfg = _get_ocr_settings()
+    receipt_ocr.configure(
+        openai_api_key=cfg['openai_api_key'],
+        openrouter_api_key=cfg['openrouter_api_key'],
+        openrouter_model=cfg['openrouter_model'],
+    )
+    return cfg
+
+
+# Initialize the receipt OCR (prefers OpenRouter, falls back to OpenAI if configured)
+_initial_ocr_cfg = _get_ocr_settings()
+openai_api_key = _initial_ocr_cfg['openai_api_key']
+openrouter_api_key = _initial_ocr_cfg['openrouter_api_key']
+openrouter_model = _initial_ocr_cfg['openrouter_model']
+print(f"DEBUG: OpenRouter API Key loaded: {'YES' if openrouter_api_key else 'NO'} (model: {openrouter_model})")
 print(f"DEBUG: OpenAI API Key loaded: {'YES' if openai_api_key else 'NO'}")
-if openai_api_key:
-    print(f"DEBUG: API Key starts with: {openai_api_key[:10]}...")
-if not openai_api_key:
-    print("WARNING: OPENAI_API_KEY environment variable not set!")
-receipt_ocr = ReceiptOCRGenAI(openai_api_key=openai_api_key)
+if not openrouter_api_key and not openai_api_key:
+    print("WARNING: Neither OPENROUTER_API_KEY nor OPENAI_API_KEY is set!")
+receipt_ocr = ReceiptOCRGenAI(
+    openai_api_key=openai_api_key,
+    openrouter_api_key=openrouter_api_key,
+    openrouter_model=openrouter_model,
+)
 
 # Expense categories for business tax purposes
 EXPENSE_CATEGORIES = [
@@ -132,12 +207,15 @@ class ExpenseForm(FlaskForm):
     merchant_name = StringField('Merchant Name', validators=[DataRequired()])
     location = StringField('Location (City, State)', validators=[Optional()])
     address = StringField('Full Address', validators=[Optional()])
-    amount = FloatField('Amount', validators=[DataRequired(), NumberRange(min=0.01)])
+    amount = FloatField('Amount (Paid Today)', validators=[InputRequired(), NumberRange(min=0)])
     date = DateField('Date', validators=[DataRequired()], default=date.today)
     category = SelectField('Category', choices=EXPENSE_CATEGORIES, validators=[DataRequired()])
     subtotal = FloatField('Subtotal', validators=[Optional(), NumberRange(min=0)])
     tax_amount = FloatField('Tax Amount', validators=[Optional(), NumberRange(min=0)])
     discount_amount = FloatField('Discount', validators=[Optional(), NumberRange(min=0)])
+    store_credit_used = FloatField('Store Credit Used', validators=[Optional(), NumberRange(min=0)])
+    prior_payments = FloatField('Prior Payments (Layaway / Deposit)', validators=[Optional(), NumberRange(min=0)])
+    payment_notes = StringField('Payment Notes', validators=[Optional(), Length(max=500)])
     tax_rate = FloatField('Tax Rate (%)', validators=[Optional(), NumberRange(min=0)])
     raw_json = HiddenField('Raw JSON')
     description = TextAreaField('Description')
@@ -221,6 +299,9 @@ def init_db():
             subtotal REAL,
             tax_amount REAL,
             discount_amount REAL,
+            store_credit_used REAL DEFAULT 0,
+            prior_payments REAL DEFAULT 0,
+            payment_notes TEXT,
             tax_rate REAL,
             raw_json TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -273,6 +354,15 @@ def init_db():
     except sqlite3.OperationalError:
         pass
     
+    # App settings table (e.g. OpenRouter API key / model overrides)
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+
     # Add additional columns if they don't exist (handle each separately so one failure doesn't stop the rest)
     for col_sql in [
         'ALTER TABLE expenses ADD COLUMN location TEXT',
@@ -280,6 +370,9 @@ def init_db():
         'ALTER TABLE expenses ADD COLUMN subtotal REAL',
         'ALTER TABLE expenses ADD COLUMN tax_amount REAL',
         'ALTER TABLE expenses ADD COLUMN discount_amount REAL',
+        'ALTER TABLE expenses ADD COLUMN store_credit_used REAL DEFAULT 0',
+        'ALTER TABLE expenses ADD COLUMN prior_payments REAL DEFAULT 0',
+        'ALTER TABLE expenses ADD COLUMN payment_notes TEXT',
         'ALTER TABLE expenses ADD COLUMN tax_rate REAL',
         'ALTER TABLE expenses ADD COLUMN raw_json TEXT'
     ]:
@@ -1330,6 +1423,7 @@ def _build_scan_entry(ocr_result, user_id, file_hash, filename):
     if hasattr(date_val, 'isoformat'):
         date_val = date_val.isoformat()
     entry = {k: ocr_result.get(k) for k in ('address', 'subtotal', 'tax_amount', 'tax_rate', 'discount_amount',
+                                            'store_credit_used', 'prior_payments', 'payment_notes',
                                             'raw_text', 'method', 'page_count', 'is_multipage')}
     entry.update({
         'merchant_name': merchant, 'location': location, 'location_match': location_match, 'category': category,
@@ -1450,11 +1544,15 @@ def _insert_expense_from_entry(conn, user_id, entry, filename, file_hash):
     cursor = conn.cursor()
     cursor.execute('''
         INSERT INTO expenses (user_id, merchant_name, location, address, amount, date, category, description,
-                              receipt_filename, file_hash, subtotal, tax_amount, discount_amount, tax_rate, raw_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                              receipt_filename, file_hash, subtotal, tax_amount, discount_amount,
+                              store_credit_used, prior_payments, payment_notes, tax_rate, raw_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ''', (user_id, entry['merchant_name'], entry.get('location'), entry.get('address'), entry['amount'], entry['date'],
           entry.get('category') or 'other', entry.get('description'), filename, file_hash, entry.get('subtotal'),
-          entry.get('tax_amount'), entry.get('discount_amount') or 0, entry.get('tax_rate'), entry.get('raw_text')))
+          entry.get('tax_amount'), entry.get('discount_amount') or 0,
+          entry.get('store_credit_used') or 0, entry.get('prior_payments') or 0,
+          (entry.get('payment_notes') or '').strip() or None,
+          entry.get('tax_rate'), entry.get('raw_text')))
     expense_id = cursor.lastrowid
     for item in entry.get('items') or []:
         if item.get('description') and item.get('price') is not None:
@@ -1707,6 +1805,9 @@ def _form_to_ocr_result(form, items, raw_text=None):
         'subtotal': form.subtotal.data if form.subtotal.data is not None else request.form.get('subtotal', ''),
         'tax_amount': form.tax_amount.data if form.tax_amount.data is not None else request.form.get('tax_amount', ''),
         'discount_amount': form.discount_amount.data if form.discount_amount.data is not None else request.form.get('discount_amount', ''),
+        'store_credit_used': form.store_credit_used.data if form.store_credit_used.data is not None else request.form.get('store_credit_used', ''),
+        'prior_payments': form.prior_payments.data if form.prior_payments.data is not None else request.form.get('prior_payments', ''),
+        'payment_notes': form.payment_notes.data if form.payment_notes.data is not None else request.form.get('payment_notes', ''),
         'tax_rate': form.tax_rate.data if form.tax_rate.data is not None else request.form.get('tax_rate', ''),
         'raw_text': raw_text or form.raw_json.data,
         'items': items,
@@ -1739,6 +1840,9 @@ def new_expense():
             subtotal_value = form.subtotal.data if form.subtotal.data is not None else None
             tax_amount_value = form.tax_amount.data if form.tax_amount.data is not None else None
             discount_amount = form.discount_amount.data if form.discount_amount.data is not None else 0
+            store_credit_used = form.store_credit_used.data if form.store_credit_used.data is not None else 0
+            prior_payments = form.prior_payments.data if form.prior_payments.data is not None else 0
+            payment_notes = (form.payment_notes.data or '').strip() or None
             tax_rate_value = form.tax_rate.data if form.tax_rate.data is not None else None
 
             conn = sqlite3.connect('receipts.db')
@@ -1747,9 +1851,10 @@ def new_expense():
                 INSERT INTO expenses (
                     user_id, merchant_name, location, address, amount, date, category,
                     description, receipt_filename, file_hash, subtotal, tax_amount,
-                    discount_amount, tax_rate, raw_json
+                    discount_amount, store_credit_used, prior_payments, payment_notes,
+                    tax_rate, raw_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 current_user.id,
                 form.merchant_name.data.strip(),
@@ -1764,6 +1869,9 @@ def new_expense():
                 subtotal_value,
                 tax_amount_value,
                 discount_amount,
+                store_credit_used,
+                prior_payments,
+                payment_notes,
                 tax_rate_value,
                 None,
             ))
@@ -1848,12 +1956,15 @@ def save_expense():
         subtotal_value = form.subtotal.data if form.subtotal.data is not None else None
         tax_amount_value = form.tax_amount.data if form.tax_amount.data is not None else None
         discount_amount = form.discount_amount.data if form.discount_amount.data is not None else 0
+        store_credit_used = form.store_credit_used.data if form.store_credit_used.data is not None else 0
+        prior_payments = form.prior_payments.data if form.prior_payments.data is not None else 0
+        payment_notes = (form.payment_notes.data or '').strip() or None
         tax_rate_value = form.tax_rate.data if form.tax_rate.data is not None else None
         
         # Insert the main expense including advanced totals
         cursor.execute('''
-            INSERT INTO expenses (user_id, merchant_name, location, address, amount, date, category, description, receipt_filename, file_hash, subtotal, tax_amount, discount_amount, tax_rate, raw_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO expenses (user_id, merchant_name, location, address, amount, date, category, description, receipt_filename, file_hash, subtotal, tax_amount, discount_amount, store_credit_used, prior_payments, payment_notes, tax_rate, raw_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             current_user.id,
             form.merchant_name.data,
@@ -1868,6 +1979,9 @@ def save_expense():
             subtotal_value,
             tax_amount_value,
             discount_amount,
+            store_credit_used,
+            prior_payments,
+            payment_notes,
             tax_rate_value,
             form.raw_json.data
         ))
@@ -2632,7 +2746,8 @@ def edit_expense(expense_id):
         # Get expense details (ensure it belongs to current user)
         cursor.execute('''
              SELECT id, merchant_name, amount, date, category, description, receipt_filename,
-                 subtotal, tax_amount, discount_amount, tax_rate, location, address, raw_json
+                 subtotal, tax_amount, discount_amount, tax_rate, location, address, raw_json,
+                 store_credit_used, prior_payments, payment_notes
             FROM expenses 
             WHERE id = ? AND user_id = ?
         ''', (expense_id, current_user.id))
@@ -2656,8 +2771,8 @@ def edit_expense(expense_id):
         locations = [{'name': r[0], 'address': r[1], 'category': r[2]} for r in cursor.fetchall()]
         conn.close()
         
-        # Check if we have reprocessed data in session
-        reprocessed_data = session.pop(f'reprocessed_ocr_{expense_id}', None)
+        # Check if we have reprocessed data (disk cache preferred; fallback to session)
+        reprocessed_data = _pop_reprocessed_ocr(expense_id)
         
         # Create form and populate with existing data
         form = ExpenseForm()
@@ -2670,10 +2785,13 @@ def edit_expense(expense_id):
             form.amount.data = reprocessed_data.get('amount')
             form.date.data = parse_date_string(reprocessed_data.get('date'))
                 
-            form.category.data = reprocessed_data.get('category', 'other')
+            form.category.data = reprocessed_data.get('category') or expense[4] or 'other'
             form.subtotal.data = reprocessed_data.get('subtotal')
             form.tax_amount.data = reprocessed_data.get('tax_amount')
             form.discount_amount.data = reprocessed_data.get('discount_amount')
+            form.store_credit_used.data = reprocessed_data.get('store_credit_used')
+            form.prior_payments.data = reprocessed_data.get('prior_payments')
+            form.payment_notes.data = reprocessed_data.get('payment_notes')
             form.tax_rate.data = reprocessed_data.get('tax_rate')
             form.raw_json.data = reprocessed_data.get('raw_text')
             form.description.data = expense[5] # keep original description
@@ -2692,6 +2810,9 @@ def edit_expense(expense_id):
             form.subtotal.data = expense[7]
             form.tax_amount.data = expense[8]
             form.discount_amount.data = expense[9]
+            form.store_credit_used.data = expense[14] if expense[14] is not None else 0
+            form.prior_payments.data = expense[15] if expense[15] is not None else 0
+            form.payment_notes.data = expense[16]
             form.tax_rate.data = expense[10]
             form.raw_json.data = expense[13]
             
@@ -2715,6 +2836,9 @@ def edit_expense(expense_id):
                 'subtotal': expense[7],
                 'tax_amount': expense[8],
                 'discount_amount': expense[9],
+                'store_credit_used': expense[14] if expense[14] is not None else 0,
+                'prior_payments': expense[15] if expense[15] is not None else 0,
+                'payment_notes': expense[16],
                 'tax_rate': expense[10],
                 'raw_text': expense[13],
                 'location_match': location_match_data,
@@ -2744,13 +2868,78 @@ def edit_expense(expense_id):
         flash(f"Error loading expense: {str(e)}", 'error')
         return redirect(url_for('view_expenses'))
 
+def _resolve_receipt_file_path(filename):
+    """Safely resolve a stored receipt filename inside UPLOAD_FOLDER (with .pdf fallback)."""
+    if not filename:
+        return None, None
+    safe_name = os.path.basename(filename)
+    upload_dir = os.path.abspath(app.config['UPLOAD_FOLDER'])
+    candidate = os.path.abspath(os.path.join(upload_dir, safe_name))
+    if os.path.commonpath([upload_dir, candidate]) == upload_dir and os.path.isfile(candidate):
+        return candidate, safe_name
+    base_name = os.path.splitext(safe_name)[0]
+    pdf_name = f"{base_name}.pdf"
+    pdf_candidate = os.path.abspath(os.path.join(upload_dir, pdf_name))
+    if os.path.commonpath([upload_dir, pdf_candidate]) == upload_dir and os.path.isfile(pdf_candidate):
+        return pdf_candidate, pdf_name
+    return None, None
+
+
+def _parse_keep_existing_date(source, default=True):
+    """Parse keep_existing_date from form or JSON payload; defaults to True (date-locked)."""
+    if source is None:
+        return default
+    if hasattr(source, 'getlist'):
+        vals = [str(v).strip().lower() for v in source.getlist('keep_existing_date')]
+        if not vals:
+            return default
+        if any(v in ('1', 'true', 'on', 'yes') for v in vals):
+            return True
+        return False
+    if isinstance(source, dict):
+        if 'keep_existing_date' not in source or source['keep_existing_date'] is None:
+            return default
+        val = source['keep_existing_date']
+        if isinstance(val, bool):
+            return val
+        return str(val).strip().lower() not in ('0', 'false', 'no', 'off', '')
+    return default
+
+
+def _reprocess_cache_path(expense_id):
+    os.makedirs(OCR_CACHE_FOLDER, exist_ok=True)
+    return os.path.join(OCR_CACHE_FOLDER, f'reprocess_{int(expense_id)}.json')
+
+
+def _save_reprocessed_ocr(expense_id, data):
+    path = _reprocess_cache_path(expense_id)
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(data, f)
+
+
+def _pop_reprocessed_ocr(expense_id):
+    path = _reprocess_cache_path(expense_id)
+    if os.path.exists(path):
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            os.remove(path)
+            return data
+        except Exception:
+            pass
+    return session.pop(f'reprocessed_ocr_{expense_id}', None)
+
+
 @app.route('/reprocess_expense/<int:expense_id>', methods=['POST'])
 @login_required
 def reprocess_expense(expense_id):
-    """Re-run OCR for an existing expense."""
+    """Re-run Vision OCR for an existing expense (date-locked by default)."""
     conn = sqlite3.connect('receipts.db')
     cursor = conn.cursor()
-    cursor.execute('SELECT receipt_filename FROM expenses WHERE id = ? AND user_id = ?', (expense_id, current_user.id))
+    cursor.execute(
+        'SELECT receipt_filename, date, category FROM expenses WHERE id = ? AND user_id = ?',
+        (expense_id, current_user.id)
+    )
     expense = cursor.fetchone()
     conn.close()
 
@@ -2758,19 +2947,19 @@ def reprocess_expense(expense_id):
         flash('Expense not found!', 'error')
         return redirect(url_for('view_expenses'))
 
-    filename = expense[0]
+    filename, existing_date, existing_category = expense[0], expense[1], expense[2]
     if not filename:
         flash('No receipt file is attached to this expense.', 'warning')
         return redirect(url_for('edit_expense', expense_id=expense_id))
 
-    filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-    
-    if not os.path.exists(filepath):
+    filepath, _ = _resolve_receipt_file_path(filename)
+    if not filepath:
         flash('Receipt image file not found on server.', 'error')
         return redirect(url_for('edit_expense', expense_id=expense_id))
 
+    keep_existing_date = _parse_keep_existing_date(request.form, default=True)
+
     try:
-        flash('Reprocessing receipt with OpenAI...', 'info')
         ocr_result = receipt_ocr.process_receipt(filepath)
         
         if ocr_result.get('success'):
@@ -2793,14 +2982,21 @@ def reprocess_expense(expense_id):
                     'name': location_match[1],
                     'category': location_match[2]
                 }
-            
-            # Convert date object to string for session serialization
-            if ocr_result.get('date') and hasattr(ocr_result['date'], 'isoformat'):
-                ocr_result['date'] = ocr_result['date'].isoformat()
-            
-            # Store in session for edit_expense to pick up
-            session[f'reprocessed_ocr_{expense_id}'] = ocr_result
-            flash('Receipt reprocessed successfully! Review and save changes below.', 'success')
+            elif existing_category:
+                ocr_result['category'] = existing_category
+
+            # CRITICAL: Lock existing date by default unless explicitly unchecked or empty
+            if keep_existing_date and existing_date:
+                ocr_result['date'] = str(existing_date)
+            else:
+                if ocr_result.get('date') and hasattr(ocr_result['date'], 'isoformat'):
+                    ocr_result['date'] = ocr_result['date'].isoformat()
+                elif not ocr_result.get('date') and existing_date:
+                    ocr_result['date'] = str(existing_date)
+
+            _save_reprocessed_ocr(expense_id, ocr_result)
+            date_note = ' (existing date preserved)' if (keep_existing_date and existing_date) else ''
+            flash(f'Receipt reprocessed successfully{date_note}! Review and click Update expense to save.', 'success')
         else:
             flash(f"Reprocessing failed: {ocr_result.get('error', 'Unknown error')}", 'error')
             
@@ -2808,6 +3004,270 @@ def reprocess_expense(expense_id):
         flash(f"Error during reprocessing: {str(e)}", 'error')
         
     return redirect(url_for('edit_expense', expense_id=expense_id))
+
+
+@app.route('/settings', methods=['GET', 'POST'])
+@login_required
+def settings_page():
+    """Configure OpenRouter API key and vision model."""
+    form = FlaskForm()
+    if request.method == 'POST':
+        if not form.validate_on_submit():
+            flash('Session expired — please try again.', 'error')
+            return redirect(url_for('settings_page'))
+        new_model = (request.form.get('openrouter_model') or '').strip() or DEFAULT_OPENROUTER_MODEL
+        new_key = (request.form.get('openrouter_api_key') or '').strip()
+        clear_key = request.form.get('clear_openrouter_key') == '1'
+
+        _set_app_setting('openrouter_model', new_model)
+        if clear_key:
+            _set_app_setting('openrouter_api_key', '')
+        elif new_key:
+            _set_app_setting('openrouter_api_key', new_key)
+
+        _configure_ocr_client()
+        flash(f'OCR settings saved. Active provider: {receipt_ocr.provider or "none"} ({receipt_ocr.default_model}).', 'success')
+        return redirect(url_for('settings_page'))
+
+    cfg = _get_ocr_settings()
+    return render_template(
+        'settings.html',
+        form=form,
+        active_provider=receipt_ocr.provider,
+        active_model=receipt_ocr.default_model,
+        openrouter_model=cfg['openrouter_model'],
+        key_source=cfg['openrouter_key_source'],
+        has_openrouter_key=bool(cfg['openrouter_api_key']),
+        has_env_openrouter_key=bool((os.getenv('OPENROUTER_API_KEY') or '').strip()),
+        has_openai_fallback=bool(cfg['openai_api_key']),
+    )
+
+
+@app.route('/reprocess')
+@login_required
+def batch_reprocess_page():
+    """Batch re-process existing receipts with date-locking and live progress."""
+    conn = sqlite3.connect('receipts.db')
+    try:
+        rows = conn.execute(
+            'SELECT DISTINCT strftime("%Y", date) AS yr FROM expenses '
+            'WHERE user_id = ? AND date IS NOT NULL ORDER BY yr DESC',
+            (current_user.id,)
+        ).fetchall()
+        available_years = [r[0] for r in rows if r[0]]
+    finally:
+        conn.close()
+
+    requested_year = (request.args.get('year') or '').strip()
+    if requested_year and requested_year in available_years:
+        default_year = requested_year
+    else:
+        default_year = str(date.today().year) if str(date.today().year) in available_years else (available_years[0] if available_years else '')
+
+    return render_template(
+        'reprocess.html',
+        form=FlaskForm(),
+        available_years=available_years,
+        default_year=default_year,
+        active_provider=receipt_ocr.provider,
+        active_model=receipt_ocr.default_model,
+    )
+
+
+@app.route('/api/reprocess/candidates')
+@login_required
+def api_reprocess_candidates():
+    """Return existing receipts eligible for batch re-processing."""
+    year = (request.args.get('year') or '').strip()
+    only_missing = request.args.get('only_missing') == '1'
+
+    sql = (
+        'SELECT id, merchant_name, date, amount, receipt_filename, subtotal, payment_notes '
+        'FROM expenses WHERE user_id = ? AND receipt_filename IS NOT NULL AND TRIM(receipt_filename) != ""'
+    )
+    params = [current_user.id]
+    if year:
+        if not year.isdigit():
+            return jsonify({'success': False, 'error': 'year must be a number'}), 400
+        sql += ' AND strftime("%Y", date) = ?'
+        params.append(year)
+    if only_missing:
+        sql += ' AND (subtotal IS NULL OR payment_notes IS NULL OR TRIM(payment_notes) = "")'
+    sql += ' ORDER BY date DESC, id DESC'
+
+    conn = sqlite3.connect('receipts.db')
+    try:
+        rows = conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+    candidates = []
+    missing_files_count = 0
+    for exp_id, merchant_name, exp_date, amount, receipt_filename, subtotal, payment_notes in rows:
+        filepath, _ = _resolve_receipt_file_path(receipt_filename)
+        if not filepath:
+            missing_files_count += 1
+            continue
+        candidates.append({
+            'id': exp_id,
+            'merchant_name': merchant_name,
+            'date': exp_date,
+            'amount': amount,
+            'receipt_filename': receipt_filename,
+        })
+
+    return jsonify({
+        'success': True,
+        'count': len(candidates),
+        'missing_files_count': missing_files_count,
+        'candidates': candidates,
+    })
+
+
+@app.route('/api/reprocess/<int:expense_id>', methods=['POST'])
+@login_required
+def api_reprocess_expense(expense_id):
+    """Re-process one stored receipt in-place (preserves expense ID and locks date by default)."""
+    payload = request.get_json(silent=True) or {}
+    keep_existing_date = _parse_keep_existing_date(payload, default=True)
+
+    conn = sqlite3.connect('receipts.db')
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute(
+            'SELECT id, merchant_name, date, amount, receipt_filename, subtotal, tax_amount, '
+            'discount_amount, store_credit_used, prior_payments, payment_notes, tax_rate '
+            'FROM expenses WHERE id = ? AND user_id = ?',
+            (expense_id, current_user.id)
+        ).fetchone()
+        if not row:
+            return jsonify({'success': False, 'error': 'Expense not found'}), 404
+
+        filepath, _ = _resolve_receipt_file_path(row['receipt_filename'])
+        if not filepath:
+            return jsonify({'success': False, 'error': 'Receipt file not found on disk'}), 404
+
+        result = receipt_ocr.process_receipt(filepath)
+        if not result.get('success'):
+            return jsonify({'success': False, 'error': result.get('error', 'OCR failed')}), 500
+
+        existing_date = (str(row['date']).strip() if row['date'] is not None else '')
+        ocr_date = result.get('date')
+        if hasattr(ocr_date, 'isoformat'):
+            ocr_date = ocr_date.isoformat()
+        ocr_date_str = str(ocr_date).strip() if ocr_date else ''
+
+        # CRITICAL: Never overwrite an existing saved date when keep_existing_date is True
+        if keep_existing_date and existing_date:
+            final_date = existing_date
+            date_locked = True
+        else:
+            final_date = ocr_date_str or existing_date
+            date_locked = False
+
+        items = result.get('items') or []
+        calculated_subtotal = 0.0
+        for it in items:
+            try:
+                calculated_subtotal += float(it.get('price') or 0) * int(it.get('quantity') or 1)
+            except (ValueError, TypeError):
+                pass
+
+        subtotal_val = result.get('subtotal')
+        if subtotal_val is None and items:
+            subtotal_val = round(calculated_subtotal, 2)
+        tax_amount_val = result.get('tax_amount')
+        if tax_amount_val is None:
+            tax_amount_val = 0.0
+        discount_val = result.get('discount_amount')
+        if discount_val is None:
+            discount_val = 0.0
+        store_credit_val = result.get('store_credit_used')
+        if store_credit_val is None:
+            store_credit_val = 0.0
+        prior_payments_val = result.get('prior_payments')
+        if prior_payments_val is None:
+            prior_payments_val = 0.0
+        payment_notes_val = (result.get('payment_notes') or '').strip() or None
+        tax_rate_val = result.get('tax_rate')
+
+        new_amount = result.get('amount')
+        try:
+            final_amount = round(float(new_amount), 2) if new_amount is not None else row['amount']
+        except (ValueError, TypeError):
+            final_amount = row['amount']
+
+        # In-place UPDATE preserves expense.id (eBay Dashboard source_id stays intact)
+        conn.execute('''
+            UPDATE expenses
+            SET date = ?,
+                amount = ?,
+                subtotal = ?,
+                tax_amount = ?,
+                discount_amount = ?,
+                store_credit_used = ?,
+                prior_payments = ?,
+                payment_notes = ?,
+                tax_rate = ?,
+                raw_json = ?
+            WHERE id = ? AND user_id = ?
+        ''', (
+            final_date,
+            final_amount,
+            subtotal_val,
+            tax_amount_val,
+            discount_val,
+            store_credit_val,
+            prior_payments_val,
+            payment_notes_val,
+            tax_rate_val,
+            result.get('raw_text'),
+            expense_id,
+            current_user.id,
+        ))
+
+        if items:
+            conn.execute('DELETE FROM receipt_items WHERE expense_id = ?', (expense_id,))
+            for it in items:
+                if it.get('description') and it.get('price') is not None:
+                    try:
+                        conn.execute('''
+                            INSERT INTO receipt_items (expense_id, sku, description, price, quantity, raw_line)
+                            VALUES (?, ?, ?, ?, ?, ?)
+                        ''', (
+                            expense_id,
+                            it.get('sku'),
+                            str(it['description']),
+                            float(it['price']),
+                            int(it.get('quantity') or 1),
+                            it.get('raw_line'),
+                        ))
+                    except (ValueError, TypeError):
+                        continue
+
+        conn.commit()
+
+        return jsonify({
+            'success': True,
+            'id': expense_id,
+            'merchant_name': row['merchant_name'],
+            'date': final_date,
+            'date_locked': date_locked,
+            'old_amount': row['amount'],
+            'amount': final_amount,
+            'subtotal': subtotal_val,
+            'tax_amount': tax_amount_val,
+            'discount_amount': discount_val,
+            'store_credit_used': store_credit_val,
+            'prior_payments': prior_payments_val,
+            'payment_notes': payment_notes_val,
+            'item_count': len(items),
+        })
+    except Exception as e:
+        app.logger.error(f"Error in api_reprocess_expense({expense_id}): {e}")
+        return jsonify({'success': False, 'error': str(e)}), 500
+    finally:
+        conn.close()
 
 @app.route('/update_expense/<int:expense_id>', methods=['POST'])
 @login_required
@@ -2851,13 +3311,17 @@ def update_expense(expense_id):
         subtotal_value = form.subtotal.data if form.subtotal.data is not None else None
         tax_amount_value = form.tax_amount.data if form.tax_amount.data is not None else None
         discount_amount = form.discount_amount.data if form.discount_amount.data is not None else 0
+        store_credit_used = form.store_credit_used.data if form.store_credit_used.data is not None else 0
+        prior_payments = form.prior_payments.data if form.prior_payments.data is not None else 0
+        payment_notes = (form.payment_notes.data or '').strip() or None
         tax_rate_value = form.tax_rate.data if form.tax_rate.data is not None else None
 
         cursor.execute('''
             UPDATE expenses 
             SET merchant_name = ?, location = ?, address = ?, amount = ?, date = ?, category = ?, description = ?,
-                subtotal = ?, tax_amount = ?, discount_amount = ?, tax_rate = ?,
-                receipt_filename = ?, file_hash = ?
+                subtotal = ?, tax_amount = ?, discount_amount = ?,
+                store_credit_used = ?, prior_payments = ?, payment_notes = ?,
+                tax_rate = ?, receipt_filename = ?, file_hash = ?
             WHERE id = ? AND user_id = ?
         ''', (
             form.merchant_name.data,
@@ -2870,6 +3334,9 @@ def update_expense(expense_id):
             subtotal_value,
             tax_amount_value,
             discount_amount,
+            store_credit_used,
+            prior_payments,
+            payment_notes,
             tax_rate_value,
             final_filename,
             final_hash,
@@ -2921,7 +3388,10 @@ def update_expense_field(expense_id):
             return jsonify({'success': False, 'error': 'Missing field or value'})
         
         # Validate field name - allow editing of additional numeric fields
-        allowed_fields = ['merchant_name', 'category', 'amount', 'tax_amount', 'discount_amount', 'subtotal', 'tax_rate']
+        allowed_fields = [
+            'merchant_name', 'category', 'amount', 'tax_amount', 'discount_amount',
+            'store_credit_used', 'prior_payments', 'payment_notes', 'subtotal', 'tax_rate'
+        ]
         if field not in allowed_fields:
             return jsonify({'success': False, 'error': 'Invalid field name'})
         
@@ -3102,6 +3572,9 @@ def _process_bulk_receipt_task(task):
             'tax_amount': ocr_result.get('tax_amount'),
             'tax_rate': ocr_result.get('tax_rate'),
             'discount_amount': ocr_result.get('discount_amount'),
+            'store_credit_used': ocr_result.get('store_credit_used') or 0,
+            'prior_payments': ocr_result.get('prior_payments') or 0,
+            'payment_notes': ocr_result.get('payment_notes'),
             'raw_json': ocr_result.get('raw_text'),
             'duplicate_flag': duplicate_flag,
             'duplicate_examples': [{
@@ -3318,8 +3791,9 @@ def bulk_upload_confirm():
                         INSERT INTO expenses (
                             user_id, merchant_name, location, address, amount, date, category,
                             description, receipt_filename, file_hash,
-                            subtotal, tax_amount, discount_amount, tax_rate, raw_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            subtotal, tax_amount, discount_amount,
+                            store_credit_used, prior_payments, payment_notes, tax_rate, raw_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ''', (
                         current_user.id,
                         merchant_name,
@@ -3334,6 +3808,9 @@ def bulk_upload_confirm():
                         entry.get('subtotal'),
                         entry.get('tax_amount'),
                         entry.get('discount_amount'),
+                        entry.get('store_credit_used') or 0,
+                        entry.get('prior_payments') or 0,
+                        entry.get('payment_notes'),
                         entry.get('tax_rate'),
                         entry.get('raw_json')
                     ))
@@ -3696,26 +4173,25 @@ def reanalyze_receipt(expense_id):
             else:
                 return jsonify({'success': False, 'error': 'Receipt file not found'}), 404
         
-        # Initialize OCR
-        print("Initializing OCR")
-        ocr = ReceiptOCRGenAI(openai_api_key=openai_api_key)
-        
-        # Process receipt
-        print("Processing receipt with OCR")
-        result = ocr.process_receipt(receipt_path)
+        # Process receipt using configured Vision OCR client (OpenRouter / OpenAI fallback)
+        print("Processing receipt with Vision OCR")
+        result = receipt_ocr.process_receipt(receipt_path)
         
         if not result.get('success'):
             error_msg = result.get('error', 'Failed to process receipt')
             print(f"Error in re-analyze: {error_msg}")
             return jsonify({'success': False, 'error': error_msg}), 500
             
-        # Get tax & discount information
-        tax_amount = result.get('tax_amount', 0.0)  # Default to 0.0 if not found
+        # Get tax, discount, store credit, prior payments, and payment notes
+        tax_amount = result.get('tax_amount', 0.0) or 0.0
         tax_rate = result.get('tax_rate')
-        discount_amount = result.get('discount_amount', 0.0)
+        discount_amount = result.get('discount_amount', 0.0) or 0.0
+        store_credit_used = result.get('store_credit_used', 0.0) or 0.0
+        prior_payments = result.get('prior_payments', 0.0) or 0.0
+        payment_notes = result.get('payment_notes')
         
         # For thrift stores, explicitly set tax to 0 if not found
-        merchant_name = result.get('merchant_name', '').lower()
+        merchant_name = (result.get('merchant_name') or '').lower()
         if any(store in merchant_name for store in ['thrift', 'st vincent', 'vincent', 'goodwill', 'salvation army']):
             if tax_amount == 0.0 and tax_rate is None:
                 print("Thrift store detected - setting tax to 0")
@@ -3751,22 +4227,27 @@ def reanalyze_receipt(expense_id):
             ))
         
         print(f"Calculated subtotal from items: {calculated_subtotal}")
+        final_subtotal = result.get('subtotal') if result.get('subtotal') is not None else calculated_subtotal
         
-        # Derive discount if not provided or mismatch
-        if discount_amount is None or discount_amount == 0:
-            discount_amount = round(calculated_subtotal + tax_amount - result.get('amount', 0), 2)
-            if discount_amount < 0:
-                discount_amount = abs(discount_amount)
+        # Derive discount if not provided (accounting for store credit & prior payments)
+        if (discount_amount is None or discount_amount == 0) and result.get('amount') is not None:
+            derived = round(final_subtotal + tax_amount - store_credit_used - prior_payments - float(result.get('amount', 0)), 2)
+            if derived > 0.009:
+                discount_amount = derived
         
-        # Update expense with tax, discount, and calculated subtotal
+        # Update expense with tax, discount, store credit, prior payments, payment notes, and subtotal
         conn.execute("""
             UPDATE expenses 
-            SET subtotal = ?, tax_amount = ?, discount_amount = ?, tax_rate = ?
+            SET subtotal = ?, tax_amount = ?, discount_amount = ?,
+                store_credit_used = ?, prior_payments = ?, payment_notes = ?, tax_rate = ?
             WHERE id = ?
         """, (
-            calculated_subtotal,
+            final_subtotal,
             tax_amount,
             discount_amount,
+            store_credit_used,
+            prior_payments,
+            payment_notes,
             tax_rate,
             expense_id
         ))
@@ -4015,12 +4496,16 @@ def _api_user_id():
 def _api_expense_dict(row):
     d = dict(row)
     d['has_receipt'] = bool(d.pop('receipt_filename'))
+    d['store_credit_used'] = d.get('store_credit_used') if d.get('store_credit_used') is not None else 0.0
+    d['prior_payments'] = d.get('prior_payments') if d.get('prior_payments') is not None else 0.0
+    d['payment_notes'] = d.get('payment_notes')
     d['url'] = url_for('edit_expense', expense_id=d['id'], _external=True)
     return d
 
 
 _API_EXPENSE_SQL = (
     'SELECT e.id, e.date, e.merchant_name, e.amount, e.subtotal, e.tax_amount, e.discount_amount, '
+    'e.store_credit_used, e.prior_payments, e.payment_notes, '
     'e.category, e.description, e.location, e.address, e.receipt_filename, e.file_hash, e.created_at, '
     '(SELECT COUNT(*) FROM receipt_items i WHERE i.expense_id = e.id) AS item_count '
     'FROM expenses e WHERE e.user_id = ?'
@@ -4091,6 +4576,43 @@ def api_get_expense(expense_id):
     return jsonify(expense)
 
 
+@app.route('/api/v1/expenses/<int:expense_id>/image')
+def api_get_expense_image(expense_id):
+    """Serve the stored receipt image/PDF file for an expense (X-API-Key auth)."""
+    user_id, err = _api_user_id()
+    if err:
+        return err
+    conn = sqlite3.connect('receipts.db')
+    try:
+        row = conn.execute(
+            'SELECT receipt_filename FROM expenses WHERE id = ? AND user_id = ?',
+            (expense_id, user_id),
+        ).fetchone()
+    finally:
+        conn.close()
+
+    if not row or not row[0]:
+        return jsonify({'error': 'Receipt image not found'}), 404
+
+    filepath, safe_name = _resolve_receipt_file_path(row[0])
+    if not filepath:
+        return jsonify({'error': 'Receipt image file not found'}), 404
+
+    mime_type, _ = mimetypes.guess_type(filepath)
+    if not mime_type:
+        ext = os.path.splitext(filepath)[1].lower()
+        mime_type = {
+            '.jpg': 'image/jpeg',
+            '.jpeg': 'image/jpeg',
+            '.png': 'image/png',
+            '.webp': 'image/webp',
+            '.gif': 'image/gif',
+            '.pdf': 'application/pdf',
+        }.get(ext, 'application/octet-stream')
+
+    return send_file(filepath, mimetype=mime_type, download_name=safe_name)
+
+
 @app.route('/api/push_receipt/<int:expense_id>', methods=['POST'])
 @login_required
 def push_receipt(expense_id):
@@ -4103,7 +4625,8 @@ def push_receipt(expense_id):
     try:
         cursor.execute(
             'SELECT id, merchant_name, location, address, amount, date, category, '
-            'subtotal, tax_amount, tax_rate, discount_amount, file_hash '
+            'subtotal, tax_amount, tax_rate, discount_amount, '
+            'store_credit_used, prior_payments, payment_notes, file_hash '
             'FROM expenses WHERE id = ? AND user_id = ?',
             (expense_id, current_user.id)
         )
@@ -4112,7 +4635,8 @@ def push_receipt(expense_id):
             return jsonify({'success': False, 'error': 'Expense not found'}), 404
 
         (exp_id, merchant_name, location, address, amount, date,
-         category, subtotal, tax_amount, tax_rate, discount_amount, file_hash) = row
+         category, subtotal, tax_amount, tax_rate, discount_amount,
+         store_credit_used, prior_payments, payment_notes, file_hash) = row
 
         cursor.execute(
             'SELECT description, sku, price, quantity FROM receipt_items WHERE expense_id = ?',
@@ -4133,6 +4657,9 @@ def push_receipt(expense_id):
         'tax_amount': tax_amount,
         'tax_rate': tax_rate,
         'discount_amount': discount_amount,
+        'store_credit_used': store_credit_used if store_credit_used is not None else 0.0,
+        'prior_payments': prior_payments if prior_payments is not None else 0.0,
+        'payment_notes': payment_notes,
         'category': category,
         'address': address,
         'location': location,
@@ -4172,7 +4699,8 @@ def push_all_receipts():
     try:
         cursor.execute(
             'SELECT id, merchant_name, location, address, amount, date, category, '
-            'subtotal, tax_amount, tax_rate, discount_amount, file_hash '
+            'subtotal, tax_amount, tax_rate, discount_amount, '
+            'store_credit_used, prior_payments, payment_notes, file_hash '
             'FROM expenses WHERE user_id = ? ORDER BY date DESC',
             (current_user.id,)
         )
@@ -4186,7 +4714,8 @@ def push_all_receipts():
 
     for row in rows:
         (exp_id, merchant_name, location, address, amount, date,
-         category, subtotal, tax_amount, tax_rate, discount_amount, file_hash) = row
+         category, subtotal, tax_amount, tax_rate, discount_amount,
+         store_credit_used, prior_payments, payment_notes, file_hash) = row
 
         conn2 = sqlite3.connect('receipts.db')
         c2 = conn2.cursor()
@@ -4203,7 +4732,11 @@ def push_all_receipts():
         payload = {
             'date': date, 'merchant_name': merchant_name, 'amount': amount,
             'subtotal': subtotal, 'tax_amount': tax_amount, 'tax_rate': tax_rate,
-            'discount_amount': discount_amount, 'category': category,
+            'discount_amount': discount_amount,
+            'store_credit_used': store_credit_used if store_credit_used is not None else 0.0,
+            'prior_payments': prior_payments if prior_payments is not None else 0.0,
+            'payment_notes': payment_notes,
+            'category': category,
             'address': address, 'location': location,
             'source_id': exp_id, 'file_hash': file_hash, 'items': items,
         }

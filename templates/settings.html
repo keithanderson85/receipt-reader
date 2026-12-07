@@ -1,0 +1,78 @@
+{% extends "base.html" %}
+
+{% block title %}OCR Settings - Receipt Reader{% endblock %}
+
+{% block content %}
+<div class="d-flex align-items-center gap-2 mb-3">
+    <a href="{{ url_for('index') }}" class="btn btn-outline-secondary btn-sm px-2" aria-label="Back"><i class="bi bi-arrow-left"></i></a>
+    <div>
+        <h1 class="h4 fw-bold mb-0" style="letter-spacing:-.02em;">Vision / OCR Settings</h1>
+        <div class="small text-secondary">Configure OpenRouter API key and vision model for receipt scanning.</div>
+    </div>
+</div>
+
+<div class="card mb-3">
+    <div class="card-body">
+        <h2 class="section-title">Active Provider</h2>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            {% if active_provider == 'openrouter' %}
+                <span class="badge text-bg-success"><i class="bi bi-check-circle me-1"></i>OpenRouter</span>
+            {% elif active_provider == 'openai' %}
+                <span class="badge text-bg-warning"><i class="bi bi-info-circle me-1"></i>OpenAI (Fallback)</span>
+            {% else %}
+                <span class="badge text-bg-danger"><i class="bi bi-exclamation-triangle me-1"></i>Not Configured</span>
+            {% endif %}
+            <span class="small text-secondary">Model: <code>{{ active_model }}</code></span>
+            <span class="small text-secondary ms-auto">Key source: <strong>{{ key_source }}</strong></span>
+        </div>
+    </div>
+</div>
+
+<form method="post" action="{{ url_for('settings_page') }}" class="card mb-3" autocomplete="off">
+    {{ form.hidden_tag() }}
+    <div class="card-body">
+        <h2 class="section-title">OpenRouter Configuration</h2>
+
+        <div class="mb-3">
+            <label for="openrouter_model" class="form-label">OpenRouter Vision Model</label>
+            <input type="text" class="form-control" id="openrouter_model" name="openrouter_model"
+                   value="{{ openrouter_model }}" placeholder="google/gemini-2.5-flash" list="modelPresets">
+            <datalist id="modelPresets">
+                <option value="google/gemini-2.5-flash">Google Gemini 2.5 Flash (fast &amp; cheap)</option>
+                <option value="google/gemini-2.5-pro">Google Gemini 2.5 Pro (highest accuracy)</option>
+                <option value="openai/gpt-4o-mini">OpenAI GPT-4o Mini (via OpenRouter)</option>
+                <option value="openai/gpt-4o">OpenAI GPT-4o (via OpenRouter)</option>
+                <option value="anthropic/claude-3.5-sonnet">Anthropic Claude 3.5 Sonnet (via OpenRouter)</option>
+            </datalist>
+            <div class="form-text">Default: <code>google/gemini-2.5-flash</code>. Any OpenRouter vision-capable model ID works.</div>
+        </div>
+
+        <div class="mb-3">
+            <label for="openrouter_api_key" class="form-label">OpenRouter API Key</label>
+            <input type="password" class="form-control" id="openrouter_api_key" name="openrouter_api_key"
+                   placeholder="{% if has_openrouter_key %}Saved ({{ key_source }}) — enter a new key to replace{% else %}sk-or-v1-...{% endif %}"
+                   autocomplete="new-password">
+            <div class="form-text">
+                Leave blank to keep the current key{% if has_env_openrouter_key %} (or use <code>OPENROUTER_API_KEY</code> from <code>.env</code>){% endif %}.
+                {% if has_openai_fallback %} If no OpenRouter key is set, the app automatically falls back to <code>OPENAI_API_KEY</code>.{% endif %}
+            </div>
+        </div>
+
+        {% if key_source == 'settings' %}
+        <div class="form-check mb-3">
+            <input class="form-check-input" type="checkbox" id="clear_openrouter_key" name="clear_openrouter_key" value="1">
+            <label class="form-check-label small text-secondary" for="clear_openrouter_key">
+                Clear saved UI key override (revert to <code>.env</code>)
+            </label>
+        </div>
+        {% endif %}
+
+        <div class="d-flex gap-2">
+            <button type="submit" class="btn btn-primary"><i class="bi bi-check-lg me-1"></i>Save Settings</button>
+            <a href="{{ url_for('batch_reprocess_page') }}" class="btn btn-outline-secondary ms-auto">
+                <i class="bi bi-arrow-repeat me-1"></i>Batch Re-process Receipts
+            </a>
+        </div>
+    </div>
+</form>
+{% endblock %}

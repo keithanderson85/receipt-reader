@@ -30,6 +30,7 @@
                 <li><a class="dropdown-item" href="{{ url_for('export_expenses', format='excel', **export_args) }}"><i class="bi bi-file-earmark-excel text-success me-2"></i>Excel{% if sheet_filters or current_year or current_search %} (filtered){% endif %}</a></li>
                 <li><a class="dropdown-item" href="{{ url_for('export_expenses', format='csv', **export_args) }}"><i class="bi bi-file-earmark-text me-2"></i>CSV{% if sheet_filters or current_year or current_search %} (filtered){% endif %}</a></li>
                 <li><hr class="dropdown-divider"></li>
+                <li><a class="dropdown-item" href="{{ url_for('batch_reprocess_page', year=current_year or '') }}"><i class="bi bi-arrow-repeat me-2"></i>Batch re-process</a></li>
                 <li><button class="dropdown-item" type="button" id="pushAllBtn" onclick="pushAllToDashboard()"><i class="bi bi-send me-2"></i>Sync to dashboard</button></li>
             </ul>
         </div>

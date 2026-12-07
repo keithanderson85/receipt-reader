@@ -15,11 +15,12 @@ from receipt_items import merge_photo_items, subtotal_note
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Import OpenAI
+# Import OpenAI (used for both OpenRouter and direct OpenAI)
 try:
     from openai import (
         OpenAI,
         APIError,
+        BadRequestError,
         RateLimitError,
         APITimeoutError,
         APIConnectionError,
@@ -28,7 +29,25 @@ try:
     OPENAI_AVAILABLE = True
 except ImportError:
     OPENAI_AVAILABLE = False
-    logger.warning("OpenAI not available. Install with: pip install openai")
+    BadRequestError = Exception
+    logger.warning("OpenAI SDK not available. Install with: pip install openai")
+
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_OPENROUTER_MODEL = "google/gemini-2.5-flash"
+DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+
+
+def _non_negative_float(val, default: float = 0.0) -> float:
+    """Parse a numeric value (accepting strings like '$12.50' or '-5.00') as a non-negative float."""
+    if val is None or val == "":
+        return default
+    try:
+        if isinstance(val, str):
+            val = val.replace("$", "").replace(",", "").strip()
+        num = float(val)
+        return round(abs(num), 2)
+    except (ValueError, TypeError):
+        return default
 
 # Import PDF processing
 try:
@@ -40,26 +59,82 @@ except ImportError:
     logger.warning("PDF processing not available. Install with: pip install pdf2image pillow")
 
 class ReceiptOCRGenAI:
-    def __init__(self, openai_api_key: Optional[str] = None):
-        """Initialize the GenAI client with timeout and model selection."""
-        self.default_model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-        
-        if not openai_api_key:
-            logger.warning("No OpenAI API key provided")
+    def __init__(
+        self,
+        openai_api_key: Optional[str] = None,
+        openrouter_api_key: Optional[str] = None,
+        openrouter_model: Optional[str] = None,
+    ):
+        """Initialize the Vision OCR client (prefers OpenRouter, falls back to OpenAI)."""
+        self.provider: Optional[str] = None
+        self.default_model: str = DEFAULT_OPENROUTER_MODEL
+        self.openai_client = None
+        self.configure(
+            openai_api_key=openai_api_key,
+            openrouter_api_key=openrouter_api_key,
+            openrouter_model=openrouter_model,
+        )
+
+    def configure(
+        self,
+        openai_api_key: Optional[str] = None,
+        openrouter_api_key: Optional[str] = None,
+        openrouter_model: Optional[str] = None,
+    ) -> None:
+        """Configure or reconfigure the active vision provider and model."""
+        or_key = (openrouter_api_key or "").strip()
+        oa_key = (openai_api_key or "").strip()
+        or_model = (openrouter_model or os.getenv("OPENROUTER_MODEL") or DEFAULT_OPENROUTER_MODEL).strip()
+
+        if not OPENAI_AVAILABLE:
+            self.provider = None
             self.openai_client = None
+            self.default_model = or_model
+            logger.warning("OpenAI SDK not installed; vision OCR unavailable")
             return
 
-        try:
-            # Configure OpenAI client with a 45-second timeout to prevent hanging connections
-            self.openai_client = OpenAI(
-                api_key=openai_api_key,
-                timeout=45.0,
-                max_retries=0  # Handled in call_openai_with_retry with exponential backoff
-            )
-            logger.info(f"OpenAI client initialized successfully with model: {self.default_model}")
-        except Exception as e:
-            logger.error(f"Failed to initialize OpenAI client: {e}")
-            self.openai_client = None
+        if or_key:
+            self.provider = "openrouter"
+            self.default_model = or_model
+            try:
+                self.openai_client = OpenAI(
+                    api_key=or_key,
+                    base_url=OPENROUTER_BASE_URL,
+                    timeout=60.0,
+                    max_retries=0,  # Handled in call_openai_with_retry with exponential backoff
+                    default_headers={
+                        "HTTP-Referer": os.getenv("OPENROUTER_SITE_URL", "http://localhost:5000"),
+                        "X-Title": "Receipt Reader",
+                    },
+                )
+                logger.info(f"OpenRouter client initialized successfully with model: {self.default_model}")
+            except Exception as e:
+                logger.error(f"Failed to initialize OpenRouter client: {e}")
+                self.openai_client = None
+                self.provider = None
+            return
+
+        if oa_key:
+            self.provider = "openai"
+            self.default_model = (os.getenv("OPENAI_MODEL") or DEFAULT_OPENAI_MODEL).strip()
+            try:
+                # Configure OpenAI client with a 45-second timeout to prevent hanging connections
+                self.openai_client = OpenAI(
+                    api_key=oa_key,
+                    timeout=45.0,
+                    max_retries=0  # Handled in call_openai_with_retry with exponential backoff
+                )
+                logger.info(f"OpenAI client initialized successfully with model: {self.default_model}")
+            except Exception as e:
+                logger.error(f"Failed to initialize OpenAI client: {e}")
+                self.openai_client = None
+                self.provider = None
+            return
+
+        logger.warning("No OpenRouter or OpenAI API key provided")
+        self.provider = None
+        self.default_model = or_model
+        self.openai_client = None
 
     def _get_poppler_path(self) -> Optional[str]:
         """Resolve local poppler binary path on Windows if present."""
@@ -194,56 +269,71 @@ class ReceiptOCRGenAI:
         max_retries: int = 3,
         max_tokens: int = 2500
     ) -> Optional[str]:
-        """Call OpenAI API with typed exception handling, structured JSON mode, and exponential backoff."""
+        """Call Vision API (OpenRouter or OpenAI) with typed exception handling, JSON mode, and exponential backoff."""
         if not self.openai_client:
-            raise Exception("OpenAI client not initialized")
+            raise Exception("Vision API client not initialized")
 
         use_model = model or self.default_model
+        provider_label = "OpenRouter" if self.provider == "openrouter" else "OpenAI"
         last_error = None
+        use_json_mode = True
 
         for attempt in range(max_retries):
             try:
-                logger.info(f"OpenAI API call (attempt {attempt + 1}/{max_retries}, model: {use_model})...")
+                logger.info(f"{provider_label} API call (attempt {attempt + 1}/{max_retries}, model: {use_model})...")
 
-                response = self.openai_client.chat.completions.create(
+                kwargs = dict(
                     model=use_model,
                     messages=messages,
-                    response_format={"type": "json_object"},
                     max_tokens=max_tokens,
-                    temperature=0.1
+                    temperature=0.1,
                 )
-                
+                if use_json_mode:
+                    kwargs["response_format"] = {"type": "json_object"}
+
+                response = self.openai_client.chat.completions.create(**kwargs)
+
                 response_text = response.choices[0].message.content
-                logger.info(f"✅ OpenAI API successful on attempt {attempt + 1}")
+                logger.info(f"✅ {provider_label} API successful on attempt {attempt + 1}")
                 return response_text
-                
+
+            except BadRequestError as bad_req:
+                # Some OpenRouter vision models reject response_format={"type": "json_object"}; retry once without it.
+                if use_json_mode and "response_format" in str(bad_req).lower():
+                    logger.warning(f"⚠️ Model {use_model} rejected response_format=json_object; retrying without it.")
+                    use_json_mode = False
+                    continue
+                last_error = bad_req
+                logger.error(f"❌ Bad request during {provider_label} call: {bad_req}")
+                raise bad_req
+
             except (RateLimitError, APITimeoutError, APIConnectionError, InternalServerError) as retryable_err:
                 last_error = retryable_err
-                logger.warning(f"⚠️ Retryable OpenAI error (attempt {attempt + 1}/{max_retries}): {retryable_err}")
-                
+                logger.warning(f"⚠️ Retryable {provider_label} error (attempt {attempt + 1}/{max_retries}): {retryable_err}")
+
                 if attempt < max_retries - 1:
                     # Exponential backoff with random jitter: (2^attempt * 2) + jitter
                     jitter = random.uniform(0.5, 2.0)
                     wait_time = (2 ** attempt) * 2 + jitter
                     if isinstance(retryable_err, RateLimitError):
                         wait_time = max(wait_time, 5.0 * (attempt + 1) + jitter)
-                    
+
                     logger.info(f"⏳ Backing off for {wait_time:.1f}s before retry...")
                     time.sleep(wait_time)
                     continue
                 else:
                     raise retryable_err
-                    
+
             except Exception as e:
                 last_error = e
-                logger.error(f"❌ Non-retryable error during OpenAI call: {e}")
+                logger.error(f"❌ Non-retryable error during {provider_label} call: {e}")
                 raise e
-        
+
         logger.error(f"All {max_retries} attempts failed. Last error: {last_error}")
         raise last_error
 
     def create_fallback_result(self, image_path: str, error_message: str) -> Dict:
-        """Create a fallback result when OpenAI is unavailable."""
+        """Create a fallback result when the Vision API is unavailable."""
         filename = os.path.basename(image_path)
         
         date_match = re.search(r'(\d{8})', filename)
@@ -254,10 +344,14 @@ class ReceiptOCRGenAI:
             except Exception:
                 pass
         
+        provider_label = "OpenRouter" if self.provider == "openrouter" else "Vision API"
         return {
             'raw_text': f'Receipt processing temporarily unavailable.\nError: {error_message}\nFilename: {filename}',
             'merchant_name': 'Processing Unavailable',
             'amount': None,
+            'store_credit_used': 0.0,
+            'prior_payments': 0.0,
+            'payment_notes': None,
             'date': receipt_date or datetime.now().date(),
             'items': [{
                 'description': 'Receipt processing temporarily unavailable due to server issues',
@@ -265,7 +359,7 @@ class ReceiptOCRGenAI:
                 'quantity': 1
             }],
             'success': False,
-            'error': f'OpenAI API unavailable: {error_message}',
+            'error': f'{provider_label} unavailable: {error_message}',
             'method': 'fallback',
             'note': 'Please try again later'
         }
@@ -274,7 +368,7 @@ class ReceiptOCRGenAI:
 
 {"merchant_name": "store name", "amount": 15.99, "date": "YYYY-MM-DD"}
 
-- amount is the final grand total actually charged (after tax and discounts), as a number.
+- amount is the Paid Today amount actually charged to card/cash at the register today (after tax, discounts, store credit, and any prior layaway/deposit payments), as a number.
 - date is the transaction date.
 - If there are several images they are the top and the bottom of ONE receipt: combine them.
 - Use null for anything you cannot read. JSON only."""
@@ -382,7 +476,7 @@ class ReceiptOCRGenAI:
                     }
                 })
 
-            prompt_instructions = """Analyze this receipt image (which may have one or multiple pages/parts) and extract all financial and item details in exact JSON format:
+            prompt_instructions = """Analyze this receipt image (which may have one or multiple pages/parts) and extract all financial, payment, and item details in exact JSON format:
 
 {
     "merchant_name": "name of the business/store",
@@ -399,21 +493,29 @@ class ReceiptOCRGenAI:
             "discount": 0
         }
     ],
+    "subtotal": 14.74,
     "tax_amount": 1.25,
     "tax_rate": 8.25,
-    "subtotal": 14.74,
     "discount_amount": 0,
-    "extra_discount": 0
+    "extra_discount": 0,
+    "store_credit_used": 0,
+    "prior_payments": 0,
+    "payment_notes": "Visa *1234 $15.99"
 }
 
 Important extraction rules:
 1. Extract ALL line items across all visible pages/sections in sequential order.
 2. If quantity is specified (e.g. "3 @ $2.50" or "2 x $5.00"), set quantity and per-unit price correctly.
 3. If an item line begins with a count (e.g. "6 Men's Shoes"), set quantity=6.
-4. Calculate subtotal as sum of (price × quantity) for all items.
+4. subtotal is the sum of items BEFORE tax and before discounts/credits/prior payments.
 5. tax_amount must be the actual tax charged (0 for tax-exempt or thrift purchases).
-6. Ensure amount (total) equals subtotal + tax_amount - discounts.
-7. Return valid JSON only."""
+6. discount_amount is total markdowns, coupons, or promotional discounts (positive number, 0 if none). Do NOT lump store credit or prior layaway payments into discount_amount.
+7. store_credit_used is any store credit, trade-in credit, gift credit, or loyalty/reward points applied at checkout (positive number, 0 if none).
+8. prior_payments is any previous layaway payments, partial payments, or deposits already paid on earlier dates before today (positive number, 0 if none).
+9. amount MUST be "Paid Today" at the register — the actual amount charged to card/cash today:
+   amount = subtotal + tax_amount - discount_amount - store_credit_used - prior_payments
+10. payment_notes is a concise 1-line summary of how it was paid and any credits or layaways (e.g. "Prior layaway $100.00 · Store points $50.00 · Visa *6699 $150.00"), or null if not shown.
+11. Return valid JSON only."""
 
             if is_multi_photo and send_individually:
                 prompt_instructions += f"""
@@ -481,6 +583,15 @@ MULTI-PHOTO RECEIPT: the {len(images_to_send)} images are consecutive photos, in
             extra_discount_val = float(parsed_data.get('extra_discount', 0) or 0)
             item_level_discount += extra_discount_val
 
+            store_credit_used = _non_negative_float(parsed_data.get('store_credit_used'), 0.0)
+            prior_payments = _non_negative_float(parsed_data.get('prior_payments'), 0.0)
+            raw_payment_notes = parsed_data.get('payment_notes')
+            payment_notes = str(raw_payment_notes).strip() if raw_payment_notes else None
+            if payment_notes and payment_notes.lower() in ('null', 'none', 'n/a'):
+                payment_notes = None
+
+            method_prefix = "openrouter_vision" if self.provider == "openrouter" else "gpt_vision"
+
             result = {
                 'raw_text': response_text,
                 'merchant_name': parsed_data.get('merchant_name', ''),
@@ -492,12 +603,15 @@ MULTI-PHOTO RECEIPT: the {len(images_to_send)} images are consecutive photos, in
                 'tax_amount': parsed_data.get('tax_amount', 0),
                 'tax_rate': parsed_data.get('tax_rate'),
                 'discount_amount': parsed_data.get('discount_amount', 0) or item_level_discount,
+                'store_credit_used': store_credit_used,
+                'prior_payments': prior_payments,
+                'payment_notes': payment_notes,
                 'subtotal': parsed_data.get('subtotal'),
                 'page_count': page_count,
                 'is_multipage': page_count > 1,
                 'photo_notes': photo_notes,
                 'success': True,
-                'method': f"gpt_vision_{'pdf_' if is_pdf else 'photos_' if is_multi_photo else ''}{page_count}p",
+                'method': f"{method_prefix}_{'pdf_' if is_pdf else 'photos_' if is_multi_photo else ''}{page_count}p",
                 'original_filename': os.path.basename(image_path) if is_pdf else None,
                 'converted_filename': os.path.basename(converted_image_path) if (is_pdf or is_multi_photo) else None
             }
@@ -551,8 +665,13 @@ MULTI-PHOTO RECEIPT: the {len(images_to_send)} images are consecutive photos, in
 
             if (result.get('subtotal') is not None) and (result.get('amount') is not None):
                 try:
-                    derived_discount = (result['subtotal'] + (result['tax_amount'] or 0)) - result['amount']
-                    if derived_discount > (result['discount_amount'] or 0) + 0.009:
+                    derived_discount = (
+                        float(result['subtotal'])
+                        + float(result['tax_amount'] or 0)
+                        - float(result.get('store_credit_used') or 0)
+                        - float(result.get('prior_payments') or 0)
+                    ) - float(result['amount'])
+                    if derived_discount > float(result['discount_amount'] or 0) + 0.009:
                         result['discount_amount'] = round(derived_discount, 2)
                 except Exception:
                     pass

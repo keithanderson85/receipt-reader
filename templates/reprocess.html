@@ -1,0 +1,278 @@
+{% extends "base.html" %}
+
+{% block title %}Batch Re-process Receipts - Receipt Reader{% endblock %}
+
+{% block content %}
+<div class="d-flex align-items-center gap-2 mb-3">
+    <a href="{{ url_for('view_expenses') }}" class="btn btn-outline-secondary btn-sm px-2" aria-label="Back"><i class="bi bi-arrow-left"></i></a>
+    <div class="me-auto">
+        <h1 class="h4 fw-bold mb-0" style="letter-spacing:-.02em;">Batch Re-process Receipts</h1>
+        <div class="small text-secondary">
+            Re-read stored receipt images/PDFs to extract subtotal, tax, discounts, store credit, prior layaway payments, and payment notes.
+        </div>
+    </div>
+    <a href="{{ url_for('settings_page') }}" class="btn btn-outline-secondary btn-sm">
+        <i class="bi bi-gear me-1"></i>Settings
+    </a>
+</div>
+
+<div class="card mb-3">
+    <div class="card-body">
+        <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+            <div>
+                <span class="small text-secondary">Active OCR:</span>
+                {% if active_provider == 'openrouter' %}
+                    <span class="badge text-bg-success">OpenRouter</span>
+                {% elif active_provider == 'openai' %}
+                    <span class="badge text-bg-warning">OpenAI (Fallback)</span>
+                {% else %}
+                    <span class="badge text-bg-danger">Not Configured</span>
+                {% endif %}
+                <code class="small ms-1">{{ active_model }}</code>
+            </div>
+            <div class="small text-secondary">Existing expense IDs are preserved (eBay Dashboard links stay intact).</div>
+        </div>
+
+        <input type="hidden" id="csrfToken" value="{{ form.csrf_token._value() }}">
+
+        <div class="row g-3 align-items-end mb-3">
+            <div class="col-6 col-md-3">
+                <label class="form-label" for="filterYear">Year</label>
+                <select class="form-select" id="filterYear">
+                    <option value="">All years</option>
+                    {% for y in available_years %}
+                    <option value="{{ y }}" {% if y == default_year %}selected{% endif %}>{{ y }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="col-6 col-md-4">
+                <div class="form-check mt-2">
+                    <input class="form-check-input" type="checkbox" id="onlyMissingCheck">
+                    <label class="form-check-label small" for="onlyMissingCheck">
+                        Only receipts missing breakdown / payment notes
+                    </label>
+                </div>
+            </div>
+            <div class="col-12 col-md-5 text-md-end">
+                <button type="button" class="btn btn-outline-secondary btn-sm" id="loadCandidatesBtn">
+                    <i class="bi bi-search me-1"></i>Check matching receipts
+                </button>
+            </div>
+        </div>
+
+        <div class="alert alert-info py-2 px-3 small mb-3">
+            <div class="form-check form-switch mb-0">
+                <input class="form-check-input" type="checkbox" role="switch" id="keepExistingDate" checked>
+                <label class="form-check-label fw-semibold" for="keepExistingDate">
+                    Keep existing date (locked by default)
+                </label>
+            </div>
+            <div class="text-secondary mt-1">
+                Prevents OCR from overwriting already-saved receipt dates (OCR frequently misreads 2026 as 2023). Only uncheck if you want OCR to overwrite existing dates.
+            </div>
+        </div>
+
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            <button type="button" class="btn btn-primary" id="startBtn" {% if not active_provider %}disabled{% endif %}>
+                <i class="bi bi-play-fill me-1"></i>Start Re-processing
+            </button>
+            <button type="button" class="btn btn-danger d-none" id="stopBtn">
+                <i class="bi bi-stop-fill me-1"></i>Stop
+            </button>
+            <span class="small text-secondary ms-2" id="candidateSummary">Loading matching receipts…</span>
+        </div>
+
+        <div id="progressWrap" class="mt-3 d-none">
+            <div class="d-flex justify-content-between small mb-1">
+                <span id="progressLabel">0 / 0</span>
+                <span id="progressStats" class="text-secondary"></span>
+            </div>
+            <div class="progress" style="height: 10px;">
+                <div class="progress-bar progress-bar-striped progress-bar-animated" id="progressBar" role="progressbar" style="width: 0%;"></div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="card">
+    <div class="card-body">
+        <div class="d-flex justify-content-between align-items-center mb-2">
+            <h2 class="section-title mb-0">Results</h2>
+            <span class="small text-secondary" id="resultsCount"></span>
+        </div>
+        <div class="table-responsive">
+            <table class="table table-sm align-middle mb-0" id="resultsTable">
+                <thead>
+                    <tr class="small text-secondary">
+                        <th>Receipt</th>
+                        <th>Date</th>
+                        <th class="text-end">Paid Today</th>
+                        <th class="text-end">Subtotal</th>
+                        <th class="text-end">Tax</th>
+                        <th class="text-end">Discount</th>
+                        <th class="text-end">Credit</th>
+                        <th class="text-end">Prior Pmt</th>
+                        <th>Payment Notes</th>
+                        <th>Status</th>
+                    </tr>
+                </thead>
+                <tbody id="resultsBody">
+                    <tr><td colspan="10" class="text-center text-secondary small py-3">Click <strong>Start Re-processing</strong> to begin.</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+    const $ = id => document.getElementById(id);
+    const csrf = $('csrfToken').value;
+    let candidates = [];
+    let running = false;
+    let stopRequested = false;
+    let activeController = null;
+
+    const fmtMoney = v => (v === null || v === undefined || v === '') ? '—' : '$' + Number(v).toFixed(2);
+
+    function esc(s) {
+        return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    async function loadCandidates() {
+        const year = $('filterYear').value;
+        const onlyMissing = $('onlyMissingCheck').checked ? '1' : '0';
+        $('candidateSummary').textContent = 'Checking…';
+        try {
+            const params = new URLSearchParams();
+            if (year) params.set('year', year);
+            if (onlyMissing === '1') params.set('only_missing', '1');
+            const resp = await fetch(`/api/reprocess/candidates?${params.toString()}`);
+            const data = await resp.json();
+            if (!data.success) throw new Error(data.error || 'Failed to load candidates');
+            candidates = data.candidates || [];
+            let msg = `${candidates.length} receipt${candidates.length === 1 ? '' : 's'} with stored image/PDF`;
+            if (data.missing_files_count) {
+                msg += ` (${data.missing_files_count} skipped — file missing on disk)`;
+            }
+            $('candidateSummary').textContent = msg;
+            $('startBtn').disabled = running || candidates.length === 0 || {{ 'false' if active_provider else 'true' }};
+        } catch (err) {
+            $('candidateSummary').textContent = 'Error: ' + err.message;
+        }
+    }
+
+    $('filterYear').addEventListener('change', loadCandidates);
+    $('onlyMissingCheck').addEventListener('change', loadCandidates);
+    $('loadCandidatesBtn').addEventListener('click', loadCandidates);
+
+    $('stopBtn').addEventListener('click', function () {
+        stopRequested = true;
+        if (activeController) activeController.abort();
+        $('stopBtn').disabled = true;
+        $('progressStats').textContent = 'Stopping…';
+    });
+
+    $('startBtn').addEventListener('click', async function () {
+        if (running || candidates.length === 0) return;
+        const keepDate = $('keepExistingDate').checked;
+        if (!keepDate && !confirm('You unchecked "Keep existing date". OCR may overwrite saved receipt dates. Continue?')) {
+            return;
+        }
+
+        running = true;
+        stopRequested = false;
+        $('startBtn').disabled = true;
+        $('filterYear').disabled = true;
+        $('onlyMissingCheck').disabled = true;
+        $('loadCandidatesBtn').disabled = true;
+        $('stopBtn').classList.remove('d-none');
+        $('stopBtn').disabled = false;
+        $('progressWrap').classList.remove('d-none');
+        $('resultsBody').replaceChildren();
+
+        const total = candidates.length;
+        let done = 0, okCount = 0, errCount = 0;
+
+        const updateBar = () => {
+            const pct = total ? Math.round((done / total) * 100) : 0;
+            $('progressBar').style.width = pct + '%';
+            $('progressLabel').textContent = `${done} / ${total} (${pct}%)`;
+            $('progressStats').textContent = `${okCount} updated · ${errCount} failed`;
+            $('resultsCount').textContent = `${done} processed`;
+        };
+        updateBar();
+
+        for (const item of candidates) {
+            if (stopRequested) break;
+            activeController = new AbortController();
+            try {
+                const resp = await fetch(`/api/reprocess/${item.id}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf },
+                    body: JSON.stringify({ keep_existing_date: keepDate }),
+                    signal: activeController.signal,
+                });
+                const d = await resp.json();
+                const tr = document.createElement('tr');
+                if (d.success) {
+                    okCount++;
+                    const amtChanged = d.old_amount !== null && Math.abs(Number(d.old_amount) - Number(d.amount)) > 0.005;
+                    tr.innerHTML = `
+                        <td><a href="/edit_expense/${item.id}" target="_blank" rel="noopener">${esc(d.merchant_name || item.merchant_name)}</a></td>
+                        <td class="text-nowrap small">${esc(d.date)}${d.date_locked ? ' <i class="bi bi-lock-fill text-secondary" title="Date preserved"></i>' : ''}</td>
+                        <td class="text-end fw-semibold">${amtChanged ? `<span class="text-decoration-line-through text-secondary small me-1">${fmtMoney(d.old_amount)}</span>` : ''}${fmtMoney(d.amount)}</td>
+                        <td class="text-end">${fmtMoney(d.subtotal)}</td>
+                        <td class="text-end">${fmtMoney(d.tax_amount)}</td>
+                        <td class="text-end">${fmtMoney(d.discount_amount)}</td>
+                        <td class="text-end">${fmtMoney(d.store_credit_used)}</td>
+                        <td class="text-end">${fmtMoney(d.prior_payments)}</td>
+                        <td class="small text-secondary">${esc(d.payment_notes || '—')}</td>
+                        <td><span class="badge text-bg-success">Updated</span></td>
+                    `;
+                } else {
+                    errCount++;
+                    tr.innerHTML = `
+                        <td><a href="/edit_expense/${item.id}" target="_blank" rel="noopener">${esc(item.merchant_name)}</a></td>
+                        <td class="text-nowrap small">${esc(item.date)}</td>
+                        <td colspan="7" class="small text-danger">${esc(d.error || 'Failed')}</td>
+                        <td><span class="badge text-bg-danger">Error</span></td>
+                    `;
+                }
+                $('resultsBody').prepend(tr);
+            } catch (err) {
+                if (err.name === 'AbortError') break;
+                errCount++;
+                const tr = document.createElement('tr');
+                tr.innerHTML = `
+                    <td><a href="/edit_expense/${item.id}" target="_blank" rel="noopener">${esc(item.merchant_name)}</a></td>
+                    <td class="text-nowrap small">${esc(item.date)}</td>
+                    <td colspan="7" class="small text-danger">${esc(err.message)}</td>
+                    <td><span class="badge text-bg-danger">Error</span></td>
+                `;
+                $('resultsBody').prepend(tr);
+            } finally {
+                activeController = null;
+            }
+            done++;
+            updateBar();
+        }
+
+        running = false;
+        $('progressBar').classList.remove('progress-bar-animated');
+        $('stopBtn').classList.add('d-none');
+        $('filterYear').disabled = false;
+        $('onlyMissingCheck').disabled = false;
+        $('loadCandidatesBtn').disabled = false;
+        $('startBtn').disabled = false;
+        if (stopRequested) {
+            $('progressStats').textContent = `Stopped at ${done}/${total} · ${okCount} updated · ${errCount} failed`;
+        }
+    });
+
+    loadCandidates();
+});
+</script>
+{% endblock %}

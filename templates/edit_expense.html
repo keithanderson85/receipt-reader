@@ -18,6 +18,9 @@
 {% endif %}
 {% set subtotal_value = "%.2f"|format(subtotal_prefill|float) if subtotal_prefill not in (None, '') else '' %}
 {% set discount_value = "%.2f"|format(ocr_result.get('discount_amount')|float) if ocr_result.get('discount_amount') not in (None, '') else '' %}
+{% set store_credit_value = "%.2f"|format(ocr_result.get('store_credit_used')|float) if ocr_result.get('store_credit_used') not in (None, '') else '' %}
+{% set prior_payments_value = "%.2f"|format(ocr_result.get('prior_payments')|float) if ocr_result.get('prior_payments') not in (None, '') else '' %}
+{% set payment_notes_value = ocr_result.get('payment_notes') if ocr_result.get('payment_notes') not in (None, '') else '' %}
 {% set tax_value = "%.2f"|format(ocr_result.get('tax_amount')|float) if ocr_result.get('tax_amount') not in (None, '') else '' %}
 {% set tax_rate_value = ocr_result.get('tax_rate') if ocr_result.get('tax_rate') not in (None, '') else '' %}
 {% set duplicates = ocr_result.get('duplicates') if not editing else none %}
@@ -39,8 +42,10 @@
             <li><a class="dropdown-item" href="{{ url_for('view_expense_items', expense_id=expense_id) }}"><i class="bi bi-list-check me-2"></i>Item details</a></li>
             {% if filename %}
             <li>
-                <form action="{{ url_for('reprocess_expense', expense_id=expense_id) }}" method="post" class="m-0" onsubmit="return confirm('Re-scan this receipt with AI? This uses credits and replaces the values below with the new results.')">
-                    <button type="submit" class="dropdown-item"><i class="bi bi-arrow-repeat me-2"></i>Re-scan receipt</button>
+                <form action="{{ url_for('reprocess_expense', expense_id=expense_id) }}" method="post" class="m-0" onsubmit="return confirm('Re-process this receipt with OpenRouter? Your existing date will be kept.')">
+                    {{ form.hidden_tag() }}
+                    <input type="hidden" name="keep_existing_date" value="1">
+                    <button type="submit" class="dropdown-item"><i class="bi bi-arrow-repeat me-2"></i>Re-process with OpenRouter</button>
                 </form>
             </li>
             {% endif %}
@@ -109,6 +114,23 @@
             </button>
             {% endif %}
         </div>
+        {% if editing %}
+        <div class="card mt-2">
+            <div class="card-body py-2 px-3">
+                <form action="{{ url_for('reprocess_expense', expense_id=expense_id) }}" method="post" class="d-grid gap-2" onsubmit="return confirm('Re-process this receipt with OpenRouter? Review and click Update expense to save.')">
+                    {{ form.hidden_tag() }}
+                    <div class="form-check form-switch mb-0">
+                        <input type="hidden" name="keep_existing_date" value="0">
+                        <input class="form-check-input" type="checkbox" role="switch" id="keepExistingDateSwitch" name="keep_existing_date" value="1" checked>
+                        <label class="form-check-label small" for="keepExistingDateSwitch">Keep existing date</label>
+                    </div>
+                    <button type="submit" class="btn btn-outline-primary btn-sm">
+                        <i class="bi bi-arrow-repeat me-1"></i>Re-process with OpenRouter
+                    </button>
+                </form>
+            </div>
+        </div>
+        {% endif %}
     </aside>
     {% endif %}
 
@@ -150,7 +172,7 @@
                         {{ form.amount.label(class="form-label") }}
                         <div class="input-group">
                             <span class="input-group-text">$</span>
-                            {{ form.amount(class="form-control fw-bold", value=ocr_result['amount'] if ocr_result['amount'] else '', inputmode="decimal") }}
+                            {{ form.amount(class="form-control fw-bold", value=ocr_result['amount'] if ocr_result['amount'] not in (None, '') else '', inputmode="decimal") }}
                         </div>
                         {% if form.amount.errors %}<div class="text-danger small">{{ form.amount.errors[0] }}</div>{% endif %}
                     </div>
@@ -229,6 +251,18 @@
                     <div class="col-6">
                         {{ form.tax_rate.label(class="form-label") }}
                         <div class="input-group">{{ form.tax_rate(class="form-control", value=tax_rate_value, inputmode="decimal", placeholder="8.25") }}<span class="input-group-text">%</span></div>
+                    </div>
+                    <div class="col-6">
+                        {{ form.store_credit_used.label(class="form-label") }}
+                        <div class="input-group"><span class="input-group-text">$</span>{{ form.store_credit_used(class="form-control", value=store_credit_value, inputmode="decimal", placeholder="0.00") }}</div>
+                    </div>
+                    <div class="col-6">
+                        {{ form.prior_payments.label(class="form-label") }}
+                        <div class="input-group"><span class="input-group-text">$</span>{{ form.prior_payments(class="form-control", value=prior_payments_value, inputmode="decimal", placeholder="0.00") }}</div>
+                    </div>
+                    <div class="col-12">
+                        {{ form.payment_notes.label(class="form-label") }}
+                        {{ form.payment_notes(class="form-control", value=payment_notes_value, placeholder="e.g. Prior layaway $100.00 · Store points $50.00 · Visa *6699 $150.00") }}
                     </div>
                 </div>
             </div></div>
