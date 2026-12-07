@@ -30,4 +30,4 @@ RUN chmod +x /entrypoint.sh
 EXPOSE 5000
 
 ENTRYPOINT ["/entrypoint.sh"]
-CMD ["gunicorn", "-b", "0.0.0.0:5000", "--timeout", "600", "--workers", "2", "app:app"]
+CMD ["gunicorn", "-b", "0.0.0.0:5000", "--timeout", "600", "--workers", "2", "--threads", "6", "app:app"]

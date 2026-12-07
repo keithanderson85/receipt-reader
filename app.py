@@ -291,7 +291,12 @@ def load_user(user_id):
 
 def init_db():
     """Initialize the database with required tables."""
-    conn = sqlite3.connect('receipts.db')
+    conn = sqlite3.connect('receipts.db', timeout=30)
+    try:
+        conn.execute('PRAGMA journal_mode=WAL')
+        conn.execute('PRAGMA busy_timeout=30000')
+    except sqlite3.Error:
+        pass
     cursor = conn.cursor()
     
     # Users table for authentication
@@ -3232,7 +3237,8 @@ def api_reprocess_expense(expense_id):
     else:
         protect_amount = bool(protect_amount)
 
-    conn = sqlite3.connect('receipts.db')
+    # 1. Read expense details and close DB before slow network OCR call (allows safe parallel re-processing)
+    conn = sqlite3.connect('receipts.db', timeout=30)
     conn.row_factory = sqlite3.Row
     try:
         row = conn.execute(
@@ -3242,13 +3248,18 @@ def api_reprocess_expense(expense_id):
             'FROM expenses WHERE id = ? AND user_id = ?',
             (expense_id, current_user.id)
         ).fetchone()
-        if not row:
-            return jsonify({'success': False, 'error': 'Expense not found'}), 404
+    finally:
+        conn.close()
 
-        filepath, _ = _resolve_receipt_file_path(row['receipt_filename'])
-        if not filepath:
-            return jsonify({'success': False, 'error': 'Receipt file not found on disk'}), 404
+    if not row:
+        return jsonify({'success': False, 'error': 'Expense not found'}), 404
+    row = dict(row)
 
+    filepath, _ = _resolve_receipt_file_path(row['receipt_filename'])
+    if not filepath:
+        return jsonify({'success': False, 'error': 'Receipt file not found on disk'}), 404
+
+    try:
         result = receipt_ocr.process_receipt(filepath)
         if not result.get('success'):
             return jsonify({'success': False, 'error': result.get('error', 'OCR failed')}), 500
@@ -3340,78 +3351,84 @@ def api_reprocess_expense(expense_id):
                     ),
                 })
 
-        # Save snapshot to expense_history before overwriting so nothing is ever lost
-        conn.execute('''
-            INSERT INTO expense_history (
-                expense_id, old_date, old_amount, old_subtotal, old_tax_amount,
-                old_receipt_total, old_discount_amount, old_store_credit_used, old_prior_payments,
-                old_payment_method, old_payment_notes, old_store_number, old_transaction_number, reason
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ''', (
-            expense_id, row['date'], row['amount'], row['subtotal'], row['tax_amount'],
-            row['receipt_total'], row['discount_amount'], row['store_credit_used'], row['prior_payments'],
-            row['payment_method'], row['payment_notes'], row['store_number'], row['transaction_number'],
-            'batch_reprocess',
-        ))
+        # 2. Open short-lived write transaction with generous busy timeout
+        conn = sqlite3.connect('receipts.db', timeout=30)
+        try:
+            conn.execute('PRAGMA busy_timeout=30000')
+            # Save snapshot to expense_history before overwriting so nothing is ever lost
+            conn.execute('''
+                INSERT INTO expense_history (
+                    expense_id, old_date, old_amount, old_subtotal, old_tax_amount,
+                    old_receipt_total, old_discount_amount, old_store_credit_used, old_prior_payments,
+                    old_payment_method, old_payment_notes, old_store_number, old_transaction_number, reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''', (
+                expense_id, row['date'], row['amount'], row['subtotal'], row['tax_amount'],
+                row['receipt_total'], row['discount_amount'], row['store_credit_used'], row['prior_payments'],
+                row['payment_method'], row['payment_notes'], row['store_number'], row['transaction_number'],
+                'batch_reprocess',
+            ))
 
-        # In-place UPDATE preserves expense.id (eBay Dashboard source_id stays intact)
-        conn.execute('''
-            UPDATE expenses
-            SET date = ?,
-                amount = ?,
-                subtotal = ?,
-                tax_amount = ?,
-                receipt_total = ?,
-                discount_amount = ?,
-                store_credit_used = ?,
-                prior_payments = ?,
-                payment_method = ?,
-                payment_notes = ?,
-                store_number = ?,
-                transaction_number = ?,
-                tax_rate = ?,
-                raw_json = ?,
-                reprocessed_at = CURRENT_TIMESTAMP
-            WHERE id = ? AND user_id = ?
-        ''', (
-            final_date,
-            final_amount,
-            subtotal_val,
-            tax_amount_val,
-            receipt_total_val,
-            discount_val,
-            store_credit_val,
-            prior_payments_val,
-            payment_method_val,
-            payment_notes_val,
-            store_number_val,
-            transaction_number_val,
-            tax_rate_val,
-            result.get('raw_text'),
-            expense_id,
-            current_user.id,
-        ))
+            # In-place UPDATE preserves expense.id (eBay Dashboard source_id stays intact)
+            conn.execute('''
+                UPDATE expenses
+                SET date = ?,
+                    amount = ?,
+                    subtotal = ?,
+                    tax_amount = ?,
+                    receipt_total = ?,
+                    discount_amount = ?,
+                    store_credit_used = ?,
+                    prior_payments = ?,
+                    payment_method = ?,
+                    payment_notes = ?,
+                    store_number = ?,
+                    transaction_number = ?,
+                    tax_rate = ?,
+                    raw_json = ?,
+                    reprocessed_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND user_id = ?
+            ''', (
+                final_date,
+                final_amount,
+                subtotal_val,
+                tax_amount_val,
+                receipt_total_val,
+                discount_val,
+                store_credit_val,
+                prior_payments_val,
+                payment_method_val,
+                payment_notes_val,
+                store_number_val,
+                transaction_number_val,
+                tax_rate_val,
+                result.get('raw_text'),
+                expense_id,
+                current_user.id,
+            ))
 
-        if items:
-            conn.execute('DELETE FROM receipt_items WHERE expense_id = ?', (expense_id,))
-            for it in items:
-                if it.get('description') and it.get('price') is not None:
-                    try:
-                        conn.execute('''
-                            INSERT INTO receipt_items (expense_id, sku, description, price, quantity, raw_line)
-                            VALUES (?, ?, ?, ?, ?, ?)
-                        ''', (
-                            expense_id,
-                            it.get('sku'),
-                            str(it['description']),
-                            float(it['price']),
-                            int(it.get('quantity') or 1),
-                            it.get('raw_line'),
-                        ))
-                    except (ValueError, TypeError):
-                        continue
+            if items:
+                conn.execute('DELETE FROM receipt_items WHERE expense_id = ?', (expense_id,))
+                for it in items:
+                    if it.get('description') and it.get('price') is not None:
+                        try:
+                            conn.execute('''
+                                INSERT INTO receipt_items (expense_id, sku, description, price, quantity, raw_line)
+                                VALUES (?, ?, ?, ?, ?, ?)
+                            ''', (
+                                expense_id,
+                                it.get('sku'),
+                                str(it['description']),
+                                float(it['price']),
+                                int(it.get('quantity') or 1),
+                                it.get('raw_line'),
+                            ))
+                        except (ValueError, TypeError):
+                            continue
 
-        conn.commit()
+            conn.commit()
+        finally:
+            conn.close()
 
         return jsonify({
             'success': True,
@@ -3436,8 +3453,6 @@ def api_reprocess_expense(expense_id):
     except Exception as e:
         app.logger.error(f"Error in api_reprocess_expense({expense_id}): {e}")
         return jsonify({'success': False, 'error': str(e)}), 500
-    finally:
-        conn.close()
 
 @app.route('/update_expense/<int:expense_id>', methods=['POST'])
 @login_required

@@ -34,7 +34,7 @@
         <input type="hidden" id="csrfToken" value="{{ form.csrf_token._value() }}">
 
         <div class="row g-3 align-items-end mb-3">
-            <div class="col-6 col-md-3">
+            <div class="col-6 col-md-2">
                 <label class="form-label" for="filterYear">Year</label>
                 <select class="form-select" id="filterYear">
                     <option value="">All years</option>
@@ -43,7 +43,17 @@
                     {% endfor %}
                 </select>
             </div>
-            <div class="col-6 col-md-4">
+            <div class="col-6 col-md-3">
+                <label class="form-label" for="concurrencySelect">Parallel workers</label>
+                <select class="form-select" id="concurrencySelect">
+                    <option value="1">1 (sequential)</option>
+                    <option value="3">3 at once</option>
+                    <option value="5" selected>5 at once (Recommended)</option>
+                    <option value="8">8 at once (Fast)</option>
+                    <option value="10">10 at once (Max)</option>
+                </select>
+            </div>
+            <div class="col-12 col-md-4">
                 <div class="form-check mt-2">
                     <input class="form-check-input" type="checkbox" id="onlyMissingCheck">
                     <label class="form-check-label small" for="onlyMissingCheck">
@@ -51,9 +61,9 @@
                     </label>
                 </div>
             </div>
-            <div class="col-12 col-md-5 text-md-end">
+            <div class="col-12 col-md-3 text-md-end">
                 <button type="button" class="btn btn-outline-secondary btn-sm" id="loadCandidatesBtn">
-                    <i class="bi bi-search me-1"></i>Check matching receipts
+                    <i class="bi bi-search me-1"></i>Check matching
                 </button>
             </div>
         </div>
@@ -137,7 +147,7 @@ document.addEventListener('DOMContentLoaded', function () {
     let candidates = [];
     let running = false;
     let stopRequested = false;
-    let activeController = null;
+    const activeControllers = new Set();
 
     const fmtMoney = v => (v === null || v === undefined || v === '') ? '—' : '$' + Number(v).toFixed(2);
 
@@ -174,7 +184,8 @@ document.addEventListener('DOMContentLoaded', function () {
 
     $('stopBtn').addEventListener('click', function () {
         stopRequested = true;
-        if (activeController) activeController.abort();
+        activeControllers.forEach(ctrl => ctrl.abort());
+        activeControllers.clear();
         $('stopBtn').disabled = true;
         $('progressStats').textContent = 'Stopping…';
     });
@@ -183,6 +194,7 @@ document.addEventListener('DOMContentLoaded', function () {
         if (running || candidates.length === 0) return;
         const keepDate = $('keepExistingDate').checked;
         const protectAmt = $('protectAmount').checked;
+        const concurrency = Math.max(1, Math.min(10, parseInt($('concurrencySelect').value || '5', 10)));
         if (!keepDate && !confirm('You unchecked "Keep existing date". OCR may overwrite saved receipt dates. Continue?')) {
             return;
         }
@@ -191,21 +203,24 @@ document.addEventListener('DOMContentLoaded', function () {
         stopRequested = false;
         $('startBtn').disabled = true;
         $('filterYear').disabled = true;
+        $('concurrencySelect').disabled = true;
         $('onlyMissingCheck').disabled = true;
         $('loadCandidatesBtn').disabled = true;
         $('stopBtn').classList.remove('d-none');
         $('stopBtn').disabled = false;
         $('progressWrap').classList.remove('d-none');
+        $('progressBar').classList.add('progress-bar-animated');
         $('resultsBody').replaceChildren();
 
         const total = candidates.length;
-        let done = 0, okCount = 0, errCount = 0;
+        let done = 0, okCount = 0, errCount = 0, inFlight = 0, nextIdx = 0;
 
         const updateBar = () => {
             const pct = total ? Math.round((done / total) * 100) : 0;
             $('progressBar').style.width = pct + '%';
             $('progressLabel').textContent = `${done} / ${total} (${pct}%)`;
-            $('progressStats').textContent = `${okCount} updated · ${errCount} failed`;
+            const activeTxt = inFlight > 0 ? ` · ${inFlight} running` : '';
+            $('progressStats').textContent = `${okCount} updated · ${errCount} failed/flagged${activeTxt}`;
             $('resultsCount').textContent = `${done} processed`;
         };
         updateBar();
@@ -215,13 +230,14 @@ document.addEventListener('DOMContentLoaded', function () {
             let lastErr = 'Request failed';
             for (let attempt = 1; attempt <= maxAttempts; attempt++) {
                 if (stopRequested) return { aborted: true };
-                activeController = new AbortController();
+                const ctrl = new AbortController();
+                activeControllers.add(ctrl);
                 try {
                     const resp = await fetch(`/api/reprocess/${itemId}`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf },
                         body: JSON.stringify({ keep_existing_date: keepDate, protect_amount: protectAmt }),
-                        signal: activeController.signal,
+                        signal: ctrl.signal,
                     });
                     if (resp.redirected && resp.url && resp.url.includes('/login')) {
                         return { sessionExpired: true, error: 'Session expired — please log in again.' };
@@ -243,11 +259,15 @@ document.addEventListener('DOMContentLoaded', function () {
                             ? `Request timed out (HTTP ${resp.status})`
                             : `Non-JSON server response (HTTP ${resp.status})`;
                     }
+                    if (resp.status === 429 && attempt < maxAttempts && !stopRequested) {
+                        await new Promise(r => setTimeout(r, 5000));
+                        continue;
+                    }
                 } catch (err) {
                     if (err.name === 'AbortError') return { aborted: true };
                     lastErr = err.message || 'Network error';
                 } finally {
-                    activeController = null;
+                    activeControllers.delete(ctrl);
                 }
                 if (attempt < maxAttempts && !stopRequested) {
                     await new Promise(r => setTimeout(r, 2000));
@@ -256,62 +276,79 @@ document.addEventListener('DOMContentLoaded', function () {
             return { success: false, error: lastErr };
         }
 
-        for (const item of candidates) {
-            if (stopRequested) break;
-            const d = await reprocessOne(item.id, keepDate);
-            if (d.aborted) break;
-            if (d.sessionExpired) {
-                stopRequested = true;
-                alert(d.error);
-                break;
+        async function worker() {
+            while (!stopRequested) {
+                const idx = nextIdx++;
+                if (idx >= candidates.length) break;
+                const item = candidates[idx];
+                inFlight++;
+                updateBar();
+                const d = await reprocessOne(item.id, keepDate);
+                inFlight--;
+                if (d.aborted) {
+                    updateBar();
+                    break;
+                }
+                if (d.sessionExpired) {
+                    stopRequested = true;
+                    activeControllers.forEach(c => c.abort());
+                    activeControllers.clear();
+                    alert(d.error);
+                    updateBar();
+                    break;
+                }
+                const tr = document.createElement('tr');
+                if (d.success) {
+                    okCount++;
+                    const amtChanged = d.old_amount !== null && Math.abs(Number(d.old_amount) - Number(d.amount)) > 0.005;
+                    tr.innerHTML = `
+                        <td><a href="/edit_expense/${item.id}" target="_blank" rel="noopener">${esc(d.merchant_name || item.merchant_name)}</a></td>
+                        <td class="text-nowrap small">${esc(d.date)}${d.date_locked ? ' <i class="bi bi-lock-fill text-secondary" title="Date preserved"></i>' : ''}</td>
+                        <td class="small text-nowrap">${esc(d.store_number || '—')}</td>
+                        <td class="text-end">${fmtMoney(d.receipt_total)}</td>
+                        <td class="text-end fw-semibold">${amtChanged ? `<span class="text-decoration-line-through text-secondary small me-1">${fmtMoney(d.old_amount)}</span>` : ''}${fmtMoney(d.amount)}</td>
+                        <td class="small text-capitalize">${esc(d.payment_method || '—')}</td>
+                        <td class="text-end">${fmtMoney(d.store_credit_used)}</td>
+                        <td class="text-end">${fmtMoney(d.prior_payments)}</td>
+                        <td class="small text-secondary">${esc(d.payment_notes || '—')}</td>
+                        <td><span class="badge text-bg-success">Updated</span></td>
+                    `;
+                } else if (d.flagged) {
+                    errCount++;
+                    tr.innerHTML = `
+                        <td><a href="/edit_expense/${item.id}" target="_blank" rel="noopener">${esc(item.merchant_name)}</a></td>
+                        <td class="text-nowrap small">${esc(item.date)}</td>
+                        <td colspan="7" class="small text-warning-emphasis">${esc(d.error || 'Flagged for manual review')}</td>
+                        <td><span class="badge text-bg-warning">Flagged</span></td>
+                    `;
+                } else {
+                    errCount++;
+                    tr.innerHTML = `
+                        <td><a href="/edit_expense/${item.id}" target="_blank" rel="noopener">${esc(item.merchant_name)}</a></td>
+                        <td class="text-nowrap small">${esc(item.date)}</td>
+                        <td colspan="7" class="small text-danger">${esc(d.error || 'Failed')}</td>
+                        <td><span class="badge text-bg-danger">Error</span></td>
+                    `;
+                }
+                $('resultsBody').prepend(tr);
+                done++;
+                updateBar();
             }
-            const tr = document.createElement('tr');
-            if (d.success) {
-                okCount++;
-                const amtChanged = d.old_amount !== null && Math.abs(Number(d.old_amount) - Number(d.amount)) > 0.005;
-                tr.innerHTML = `
-                    <td><a href="/edit_expense/${item.id}" target="_blank" rel="noopener">${esc(d.merchant_name || item.merchant_name)}</a></td>
-                    <td class="text-nowrap small">${esc(d.date)}${d.date_locked ? ' <i class="bi bi-lock-fill text-secondary" title="Date preserved"></i>' : ''}</td>
-                    <td class="small text-nowrap">${esc(d.store_number || '—')}</td>
-                    <td class="text-end">${fmtMoney(d.receipt_total)}</td>
-                    <td class="text-end fw-semibold">${amtChanged ? `<span class="text-decoration-line-through text-secondary small me-1">${fmtMoney(d.old_amount)}</span>` : ''}${fmtMoney(d.amount)}</td>
-                    <td class="small text-capitalize">${esc(d.payment_method || '—')}</td>
-                    <td class="text-end">${fmtMoney(d.store_credit_used)}</td>
-                    <td class="text-end">${fmtMoney(d.prior_payments)}</td>
-                    <td class="small text-secondary">${esc(d.payment_notes || '—')}</td>
-                    <td><span class="badge text-bg-success">Updated</span></td>
-                `;
-            } else if (d.flagged) {
-                errCount++;
-                tr.innerHTML = `
-                    <td><a href="/edit_expense/${item.id}" target="_blank" rel="noopener">${esc(item.merchant_name)}</a></td>
-                    <td class="text-nowrap small">${esc(item.date)}</td>
-                    <td colspan="7" class="small text-warning-emphasis">${esc(d.error || 'Flagged for manual review')}</td>
-                    <td><span class="badge text-bg-warning">Flagged</span></td>
-                `;
-            } else {
-                errCount++;
-                tr.innerHTML = `
-                    <td><a href="/edit_expense/${item.id}" target="_blank" rel="noopener">${esc(item.merchant_name)}</a></td>
-                    <td class="text-nowrap small">${esc(item.date)}</td>
-                    <td colspan="7" class="small text-danger">${esc(d.error || 'Failed')}</td>
-                    <td><span class="badge text-bg-danger">Error</span></td>
-                `;
-            }
-            $('resultsBody').prepend(tr);
-            done++;
-            updateBar();
         }
+
+        const workerCount = Math.min(concurrency, candidates.length);
+        await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
         running = false;
         $('progressBar').classList.remove('progress-bar-animated');
         $('stopBtn').classList.add('d-none');
         $('filterYear').disabled = false;
+        $('concurrencySelect').disabled = false;
         $('onlyMissingCheck').disabled = false;
         $('loadCandidatesBtn').disabled = false;
         $('startBtn').disabled = false;
         if (stopRequested) {
-            $('progressStats').textContent = `Stopped at ${done}/${total} · ${okCount} updated · ${errCount} failed`;
+            $('progressStats').textContent = `Stopped at ${done}/${total} · ${okCount} updated · ${errCount} failed/flagged`;
         }
     });
 
