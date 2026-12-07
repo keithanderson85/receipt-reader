@@ -29,7 +29,7 @@
                         <i class="bi bi-upload text-success"></i> File uploaded successfully
                     </div>
                     <div class="mb-2" id="step1">
-                        <i class="bi bi-hourglass-split text-warning"></i> Analyzing receipt with OpenAI Vision...
+                        <i class="bi bi-hourglass-split text-warning"></i> Analyzing receipt...
                     </div>
                     <div class="mb-2" id="step2" style="display: none;">
                         <i class="bi bi-cpu text-info"></i> Extracting text and data...
@@ -87,7 +87,7 @@ document.addEventListener('DOMContentLoaded', function() {
     
     // Update steps
     setTimeout(() => {
-        step1.innerHTML = '<i class="bi bi-check-circle text-success"></i> OpenAI analysis started...';
+        step1.innerHTML = '<i class="bi bi-check-circle text-success"></i> Receipt analysis started...';
         step2.style.display = 'block';
     }, 2000);
     
@@ -125,11 +125,11 @@ document.addEventListener('DOMContentLoaded', function() {
                 progressBar.className = 'progress-bar bg-warning';
                 progressBar.style.width = '100%';
                 step3.style.display = 'block';
-                step3.innerHTML = '<i class="bi bi-exclamation-triangle text-warning"></i> OpenAI servers are temporarily busy';
+                step3.innerHTML = '<i class="bi bi-exclamation-triangle text-warning"></i> Receipt processing service is temporarily busy';
                 
                 // Show informative message about server issues
                 setTimeout(() => {
-                    const message = 'OpenAI servers are experiencing high load. Despite their status page showing operational, there are temporary server issues.\n\n' +
+                    const message = 'The receipt processing service is temporarily busy.\n\n' +
                                   'Options:\n' +
                                   '1. Try again (servers may recover)\n' +
                                   '2. Try again in a few minutes\n' +

@@ -115,43 +115,37 @@ def _set_app_setting(key, value):
 
 
 def _get_ocr_settings():
-    """Return effective OCR settings (DB override > environment variable > default)."""
+    """Return effective OpenRouter OCR settings (DB override > environment variable > default)."""
     db_or_key = _get_app_setting('openrouter_api_key', '').strip()
     env_or_key = (os.getenv('OPENROUTER_API_KEY') or '').strip()
     db_or_model = _get_app_setting('openrouter_model', '').strip()
     env_or_model = (os.getenv('OPENROUTER_MODEL') or '').strip()
-    env_oa_key = (os.getenv('OPENAI_API_KEY') or '').strip()
 
     return {
         'openrouter_api_key': db_or_key or env_or_key,
         'openrouter_key_source': 'settings' if db_or_key else ('env' if env_or_key else 'none'),
         'openrouter_model': db_or_model or env_or_model or DEFAULT_OPENROUTER_MODEL,
-        'openai_api_key': env_oa_key,
     }
 
 
 def _configure_ocr_client():
-    """Configure the global receipt_ocr client from current settings."""
+    """Configure the global receipt_ocr client from current OpenRouter settings."""
     cfg = _get_ocr_settings()
     receipt_ocr.configure(
-        openai_api_key=cfg['openai_api_key'],
         openrouter_api_key=cfg['openrouter_api_key'],
         openrouter_model=cfg['openrouter_model'],
     )
     return cfg
 
 
-# Initialize the receipt OCR (prefers OpenRouter, falls back to OpenAI if configured)
+# Initialize the receipt OCR (OpenRouter)
 _initial_ocr_cfg = _get_ocr_settings()
-openai_api_key = _initial_ocr_cfg['openai_api_key']
 openrouter_api_key = _initial_ocr_cfg['openrouter_api_key']
 openrouter_model = _initial_ocr_cfg['openrouter_model']
 print(f"DEBUG: OpenRouter API Key loaded: {'YES' if openrouter_api_key else 'NO'} (model: {openrouter_model})")
-print(f"DEBUG: OpenAI API Key loaded: {'YES' if openai_api_key else 'NO'}")
-if not openrouter_api_key and not openai_api_key:
-    print("WARNING: Neither OPENROUTER_API_KEY nor OPENAI_API_KEY is set!")
+if not openrouter_api_key:
+    print("WARNING: OPENROUTER_API_KEY is not set!")
 receipt_ocr = ReceiptOCRGenAI(
-    openai_api_key=openai_api_key,
     openrouter_api_key=openrouter_api_key,
     openrouter_model=openrouter_model,
 )
@@ -1187,7 +1181,7 @@ def process_receipt_ajax():
         file_hash = calculate_file_hash(filepath)
         
         # Process the receipt with OCR
-        print(f"Processing receipt with OpenAI: {filename}")
+        print(f"Processing receipt: {filename}")
         ocr_result = receipt_ocr.process_receipt(filepath)
         print(f"OCR processing complete. Success: {ocr_result.get('success', False)}")
         print(f"OCR result keys: {list(ocr_result.keys()) if ocr_result else 'None'}")
@@ -3026,20 +3020,19 @@ def settings_page():
             _set_app_setting('openrouter_api_key', new_key)
 
         _configure_ocr_client()
-        flash(f'OCR settings saved. Active provider: {receipt_ocr.provider or "none"} ({receipt_ocr.default_model}).', 'success')
+        flash(f'OCR settings saved ({receipt_ocr.default_model}).', 'success')
         return redirect(url_for('settings_page'))
 
     cfg = _get_ocr_settings()
     return render_template(
         'settings.html',
         form=form,
-        active_provider=receipt_ocr.provider,
+        is_configured=bool(receipt_ocr.provider),
         active_model=receipt_ocr.default_model,
         openrouter_model=cfg['openrouter_model'],
         key_source=cfg['openrouter_key_source'],
         has_openrouter_key=bool(cfg['openrouter_api_key']),
         has_env_openrouter_key=bool((os.getenv('OPENROUTER_API_KEY') or '').strip()),
-        has_openai_fallback=bool(cfg['openai_api_key']),
     )
 
 

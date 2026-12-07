@@ -42,10 +42,10 @@
             <li><a class="dropdown-item" href="{{ url_for('view_expense_items', expense_id=expense_id) }}"><i class="bi bi-list-check me-2"></i>Item details</a></li>
             {% if filename %}
             <li>
-                <form action="{{ url_for('reprocess_expense', expense_id=expense_id) }}" method="post" class="m-0" onsubmit="return confirm('Re-process this receipt with OpenRouter? Your existing date will be kept.')">
+                <form action="{{ url_for('reprocess_expense', expense_id=expense_id) }}" method="post" class="m-0" onsubmit="return confirm('Re-process this receipt? Your existing date will be kept.')">
                     {{ form.hidden_tag() }}
                     <input type="hidden" name="keep_existing_date" value="1">
-                    <button type="submit" class="dropdown-item"><i class="bi bi-arrow-repeat me-2"></i>Re-process with OpenRouter</button>
+                    <button type="submit" class="dropdown-item"><i class="bi bi-arrow-repeat me-2"></i>Re-process receipt</button>
                 </form>
             </li>
             {% endif %}
@@ -117,7 +117,7 @@
         {% if editing %}
         <div class="card mt-2">
             <div class="card-body py-2 px-3">
-                <form action="{{ url_for('reprocess_expense', expense_id=expense_id) }}" method="post" class="d-grid gap-2" onsubmit="return confirm('Re-process this receipt with OpenRouter? Review and click Update expense to save.')">
+                <form action="{{ url_for('reprocess_expense', expense_id=expense_id) }}" method="post" class="d-grid gap-2" onsubmit="return confirm('Re-process this receipt? Review and click Update expense to save.')">
                     {{ form.hidden_tag() }}
                     <div class="form-check form-switch mb-0">
                         <input type="hidden" name="keep_existing_date" value="0">
@@ -125,7 +125,7 @@
                         <label class="form-check-label small" for="keepExistingDateSwitch">Keep existing date</label>
                     </div>
                     <button type="submit" class="btn btn-outline-primary btn-sm">
-                        <i class="bi bi-arrow-repeat me-1"></i>Re-process with OpenRouter
+                        <i class="bi bi-arrow-repeat me-1"></i>Re-process receipt
                     </button>
                 </form>
             </div>

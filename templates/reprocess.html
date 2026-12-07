@@ -20,11 +20,9 @@
     <div class="card-body">
         <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
             <div>
-                <span class="small text-secondary">Active OCR:</span>
-                {% if active_provider == 'openrouter' %}
-                    <span class="badge text-bg-success">OpenRouter</span>
-                {% elif active_provider == 'openai' %}
-                    <span class="badge text-bg-warning">OpenAI (Fallback)</span>
+                <span class="small text-secondary">Status:</span>
+                {% if active_provider %}
+                    <span class="badge text-bg-success">Ready</span>
                 {% else %}
                     <span class="badge text-bg-danger">Not Configured</span>
                 {% endif %}

@@ -13,12 +13,10 @@
 
 <div class="card mb-3">
     <div class="card-body">
-        <h2 class="section-title">Active Provider</h2>
+        <h2 class="section-title">Status</h2>
         <div class="d-flex flex-wrap align-items-center gap-2">
-            {% if active_provider == 'openrouter' %}
-                <span class="badge text-bg-success"><i class="bi bi-check-circle me-1"></i>OpenRouter</span>
-            {% elif active_provider == 'openai' %}
-                <span class="badge text-bg-warning"><i class="bi bi-info-circle me-1"></i>OpenAI (Fallback)</span>
+            {% if is_configured %}
+                <span class="badge text-bg-success"><i class="bi bi-check-circle me-1"></i>Connected</span>
             {% else %}
                 <span class="badge text-bg-danger"><i class="bi bi-exclamation-triangle me-1"></i>Not Configured</span>
             {% endif %}
@@ -54,7 +52,6 @@
                    autocomplete="new-password">
             <div class="form-text">
                 Leave blank to keep the current key{% if has_env_openrouter_key %} (or use <code>OPENROUTER_API_KEY</code> from <code>.env</code>){% endif %}.
-                {% if has_openai_fallback %} If no OpenRouter key is set, the app automatically falls back to <code>OPENAI_API_KEY</code>.{% endif %}
             </div>
         </div>
 

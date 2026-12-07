@@ -34,7 +34,33 @@ except ImportError:
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_OPENROUTER_MODEL = "google/gemini-2.5-flash"
-DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+
+
+def _extract_json_object(text: str) -> Dict:
+    """Extract and parse a JSON object from an LLM response, tolerating code fences and trailing commas."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        raise ValueError("Empty response from vision model")
+
+    # Strip markdown code fences if present
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", cleaned, re.IGNORECASE)
+    if fence_match:
+        cleaned = fence_match.group(1).strip()
+
+    start_idx = cleaned.find("{")
+    end_idx = cleaned.rfind("}") + 1
+    candidate = cleaned[start_idx:end_idx] if (start_idx != -1 and end_idx > start_idx) else cleaned
+
+    try:
+        parsed = json.loads(candidate)
+    except json.JSONDecodeError:
+        # Attempt gentle cleanup for trailing commas before } or ]
+        repaired = re.sub(r",\s*([}\]])", r"\1", candidate)
+        parsed = json.loads(repaired)
+
+    if not isinstance(parsed, dict):
+        raise ValueError("Vision model returned JSON that is not an object")
+    return parsed
 
 
 def _non_negative_float(val, default: float = 0.0) -> float:
@@ -61,41 +87,39 @@ except ImportError:
 class ReceiptOCRGenAI:
     def __init__(
         self,
-        openai_api_key: Optional[str] = None,
         openrouter_api_key: Optional[str] = None,
         openrouter_model: Optional[str] = None,
+        openai_api_key: Optional[str] = None,  # deprecated alias for backwards compatibility in tests
     ):
-        """Initialize the Vision OCR client (prefers OpenRouter, falls back to OpenAI)."""
+        """Initialize the OpenRouter Vision OCR client."""
         self.provider: Optional[str] = None
         self.default_model: str = DEFAULT_OPENROUTER_MODEL
         self.openai_client = None
+        self.json_retry_delay: float = 1.0
         self.configure(
-            openai_api_key=openai_api_key,
-            openrouter_api_key=openrouter_api_key,
+            openrouter_api_key=openrouter_api_key or openai_api_key,
             openrouter_model=openrouter_model,
         )
 
     def configure(
         self,
-        openai_api_key: Optional[str] = None,
         openrouter_api_key: Optional[str] = None,
         openrouter_model: Optional[str] = None,
+        openai_api_key: Optional[str] = None,  # ignored if openrouter_api_key is set
     ) -> None:
-        """Configure or reconfigure the active vision provider and model."""
-        or_key = (openrouter_api_key or "").strip()
-        oa_key = (openai_api_key or "").strip()
+        """Configure or reconfigure the OpenRouter vision client and model."""
+        or_key = (openrouter_api_key or openai_api_key or "").strip()
         or_model = (openrouter_model or os.getenv("OPENROUTER_MODEL") or DEFAULT_OPENROUTER_MODEL).strip()
+        self.default_model = or_model
 
         if not OPENAI_AVAILABLE:
             self.provider = None
             self.openai_client = None
-            self.default_model = or_model
             logger.warning("OpenAI SDK not installed; vision OCR unavailable")
             return
 
         if or_key:
             self.provider = "openrouter"
-            self.default_model = or_model
             try:
                 self.openai_client = OpenAI(
                     api_key=or_key,
@@ -114,26 +138,8 @@ class ReceiptOCRGenAI:
                 self.provider = None
             return
 
-        if oa_key:
-            self.provider = "openai"
-            self.default_model = (os.getenv("OPENAI_MODEL") or DEFAULT_OPENAI_MODEL).strip()
-            try:
-                # Configure OpenAI client with a 45-second timeout to prevent hanging connections
-                self.openai_client = OpenAI(
-                    api_key=oa_key,
-                    timeout=45.0,
-                    max_retries=0  # Handled in call_openai_with_retry with exponential backoff
-                )
-                logger.info(f"OpenAI client initialized successfully with model: {self.default_model}")
-            except Exception as e:
-                logger.error(f"Failed to initialize OpenAI client: {e}")
-                self.openai_client = None
-                self.provider = None
-            return
-
-        logger.warning("No OpenRouter or OpenAI API key provided")
+        logger.warning("No OpenRouter API key provided")
         self.provider = None
-        self.default_model = or_model
         self.openai_client = None
 
     def _get_poppler_path(self) -> Optional[str]:
@@ -267,20 +273,19 @@ class ReceiptOCRGenAI:
         messages: List[Dict],
         model: Optional[str] = None,
         max_retries: int = 3,
-        max_tokens: int = 2500
+        max_tokens: int = 4000
     ) -> Optional[str]:
-        """Call Vision API (OpenRouter or OpenAI) with typed exception handling, JSON mode, and exponential backoff."""
+        """Call OpenRouter Vision API with typed exception handling, JSON mode fallback, and exponential backoff."""
         if not self.openai_client:
-            raise Exception("Vision API client not initialized")
+            raise Exception("Vision API client not initialized. Set OPENROUTER_API_KEY in .env or Settings.")
 
         use_model = model or self.default_model
-        provider_label = "OpenRouter" if self.provider == "openrouter" else "OpenAI"
         last_error = None
         use_json_mode = True
 
         for attempt in range(max_retries):
             try:
-                logger.info(f"{provider_label} API call (attempt {attempt + 1}/{max_retries}, model: {use_model})...")
+                logger.info(f"OpenRouter API call (attempt {attempt + 1}/{max_retries}, model: {use_model})...")
 
                 kwargs = dict(
                     model=use_model,
@@ -293,8 +298,12 @@ class ReceiptOCRGenAI:
 
                 response = self.openai_client.chat.completions.create(**kwargs)
 
-                response_text = response.choices[0].message.content
-                logger.info(f"✅ {provider_label} API successful on attempt {attempt + 1}")
+                choices = getattr(response, "choices", None) or []
+                response_text = (choices[0].message.content if choices and choices[0].message else None) or ""
+                if not response_text.strip():
+                    raise ValueError("Empty response returned by vision model")
+
+                logger.info(f"✅ OpenRouter API successful on attempt {attempt + 1}")
                 return response_text
 
             except BadRequestError as bad_req:
@@ -304,17 +313,16 @@ class ReceiptOCRGenAI:
                     use_json_mode = False
                     continue
                 last_error = bad_req
-                logger.error(f"❌ Bad request during {provider_label} call: {bad_req}")
+                logger.error(f"❌ Bad request during OpenRouter call: {bad_req}")
                 raise bad_req
 
-            except (RateLimitError, APITimeoutError, APIConnectionError, InternalServerError) as retryable_err:
+            except (RateLimitError, APITimeoutError, APIConnectionError, InternalServerError, APIError, ValueError) as retryable_err:
                 last_error = retryable_err
-                logger.warning(f"⚠️ Retryable {provider_label} error (attempt {attempt + 1}/{max_retries}): {retryable_err}")
+                logger.warning(f"⚠️ Retryable OpenRouter error (attempt {attempt + 1}/{max_retries}): {retryable_err}")
 
                 if attempt < max_retries - 1:
-                    # Exponential backoff with random jitter: (2^attempt * 2) + jitter
-                    jitter = random.uniform(0.5, 2.0)
-                    wait_time = (2 ** attempt) * 2 + jitter
+                    jitter = random.uniform(0.5, 1.5)
+                    wait_time = (2 ** attempt) * 1.5 + jitter
                     if isinstance(retryable_err, RateLimitError):
                         wait_time = max(wait_time, 5.0 * (attempt + 1) + jitter)
 
@@ -326,7 +334,7 @@ class ReceiptOCRGenAI:
 
             except Exception as e:
                 last_error = e
-                logger.error(f"❌ Non-retryable error during {provider_label} call: {e}")
+                logger.error(f"❌ Non-retryable error during OpenRouter call: {e}")
                 raise e
 
         logger.error(f"All {max_retries} attempts failed. Last error: {last_error}")
@@ -402,8 +410,8 @@ class ReceiptOCRGenAI:
                 content.append({"type": "image_url", "image_url": {
                     "url": f"data:{mime};base64,{self.encode_image_to_base64(path)}", "detail": "high"}})
             raw = self.call_openai_with_retry([{"role": "user", "content": content}],
-                                              model=self.default_model, max_retries=2, max_tokens=120)
-            data = json.loads((raw or '').strip())
+                                              model=self.default_model, max_retries=2, max_tokens=200)
+            data = _extract_json_object(raw)
             try:
                 amount = round(float(data.get('amount')), 2)
             except (TypeError, ValueError):
@@ -537,21 +545,53 @@ MULTI-PHOTO RECEIPT: the {len(images_to_send)} images are consecutive photos, in
             ]
 
             logger.info(f"Sending vision request ({len(image_content_items)} image(s), {page_count} page(s))...")
-            raw_response = self.call_openai_with_retry(messages, model=self.default_model, max_tokens=2500)
 
-            response_text = (raw_response or '').strip()
-            logger.info(f"Raw response preview: {response_text[:300]}...")
+            parsed_data = None
+            response_text = ""
+            last_parse_error = None
+            max_json_attempts = 3
 
-            try:
-                start_idx = response_text.find('{')
-                end_idx = response_text.rfind('}') + 1
-                if start_idx != -1 and end_idx > start_idx:
-                    parsed_data = json.loads(response_text[start_idx:end_idx])
-                else:
-                    parsed_data = json.loads(response_text)
-            except (json.JSONDecodeError, ValueError) as e:
-                logger.error(f"Failed to parse JSON: {e}")
-                return self.create_fallback_result(image_path, f"JSON parsing failed: {str(e)}")
+            for json_attempt in range(max_json_attempts):
+                attempt_messages = messages
+                if json_attempt > 0:
+                    retry_prompt = (
+                        prompt_instructions
+                        + "\n\nCRITICAL: Your previous response was not valid JSON. "
+                          "Return ONLY one complete, valid JSON object matching the schema above, "
+                          "with no markdown fences or commentary."
+                    )
+                    attempt_messages = [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": retry_prompt},
+                                *image_content_items,
+                            ],
+                        }
+                    ]
+
+                raw_response = self.call_openai_with_retry(
+                    attempt_messages,
+                    model=self.default_model,
+                    max_tokens=4000,
+                )
+                response_text = (raw_response or "").strip()
+                logger.info(f"Raw response preview (attempt {json_attempt + 1}): {response_text[:300]}...")
+
+                try:
+                    parsed_data = _extract_json_object(response_text)
+                    break
+                except (json.JSONDecodeError, ValueError) as e:
+                    last_parse_error = e
+                    logger.warning(
+                        f"⚠️ JSON parsing failed on attempt {json_attempt + 1}/{max_json_attempts}: {e}"
+                    )
+                    if json_attempt < max_json_attempts - 1 and self.json_retry_delay > 0:
+                        time.sleep(self.json_retry_delay * (json_attempt + 1))
+
+            if parsed_data is None:
+                logger.error(f"Failed to parse JSON after {max_json_attempts} attempts: {last_parse_error}")
+                return self.create_fallback_result(image_path, f"JSON parsing failed: {str(last_parse_error)}")
 
             # Process items list
             items_list = parsed_data.get('items', []) or []

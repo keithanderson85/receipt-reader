@@ -18,7 +18,7 @@ from PIL import Image, ImageDraw
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-os.environ.update(SECRET_KEY='test-secret', OPENAI_API_KEY='sk-test',
+os.environ.update(SECRET_KEY='test-secret', OPENROUTER_API_KEY='sk-or-test',
                   EBAY_DASHBOARD_URL='', EBAY_DASHBOARD_API_KEY='')
 
 

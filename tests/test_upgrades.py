@@ -19,19 +19,33 @@ def api(A, anon, monkeypatch):
     return anon
 
 
-def test_openrouter_client_configuration_and_openai_fallback():
+def test_openrouter_client_configuration_and_json_retry(tmp_path, monkeypatch):
     or_client = ReceiptOCRGenAI(
-        openai_api_key='sk-openai',
         openrouter_api_key='sk-or-test',
         openrouter_model='google/gemini-2.5-flash',
     )
+    or_client.json_retry_delay = 0
     assert or_client.provider == 'openrouter'
     assert or_client.default_model == DEFAULT_OPENROUTER_MODEL
     assert str(or_client.openai_client.base_url).rstrip('/') == OPENROUTER_BASE_URL
 
-    oa_client = ReceiptOCRGenAI(openai_api_key='sk-openai', openrouter_api_key='')
-    assert oa_client.provider == 'openai'
-    assert oa_client.default_model == 'gpt-4o-mini'
+    # Simulate truncated/invalid JSON on attempt 1, then valid markdown-fenced JSON on attempt 2
+    img_path = tmp_path / 'retry.jpg'
+    img_path.write_bytes(make_jpeg(label='retry'))
+    attempts = []
+
+    def flaky_call(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            return '{"merchant_name": "Cut Off", "amount": '
+        return '```json\n{"merchant_name": "Metro Pawn", "amount": 42.0, "subtotal": 42.0, "tax_amount": 0, "date": "2026-06-01", "items": [],}\n```'
+
+    monkeypatch.setattr(or_client, 'call_openai_with_retry', flaky_call)
+    res = or_client.process_receipt(str(img_path))
+    assert res['success'] is True
+    assert len(attempts) == 2
+    assert res['merchant_name'] == 'Metro Pawn'
+    assert res['amount'] == 42.0
 
 
 def test_ocr_extracts_discount_store_credit_prior_payments_and_notes(tmp_path, monkeypatch):
@@ -83,13 +97,14 @@ def test_settings_ui_updates_openrouter_model_and_key(A, client):
     assert A.receipt_ocr.provider == 'openrouter'
     assert A.receipt_ocr.default_model == 'google/gemini-2.5-pro'
 
-    # Clear key override falls back to env OPENAI_API_KEY
+    # Clear key override reverts to env OPENROUTER_API_KEY
     post2 = client.post('/settings', data={
         'openrouter_model': 'google/gemini-2.5-flash',
         'clear_openrouter_key': '1',
     }, follow_redirects=True)
     assert post2.status_code == 200
-    assert A.receipt_ocr.provider == 'openai'
+    assert A.receipt_ocr.provider == 'openrouter'
+    assert A.receipt_ocr.default_model == 'google/gemini-2.5-flash'
 
 
 def test_edit_expense_displays_and_saves_credit_layaway_and_notes(client, add_expense, db):
