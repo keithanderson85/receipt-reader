@@ -70,8 +70,23 @@ MAX_CAPTURE_PHOTOS = 8
 # Error handlers
 @app.errorhandler(413)
 def request_entity_too_large(error):
+    if request.path.startswith('/api/'):
+        return jsonify({'success': False, 'error': 'Request payload too large'}), 413
     flash('Files too large! Total upload size must be under 100MB. Try uploading fewer files at once.', 'error')
     return redirect(url_for('bulk_upload_page')), 413
+
+
+@app.errorhandler(Exception)
+def handle_api_unexpected_error(error):
+    from werkzeug.exceptions import HTTPException
+    if request.path.startswith('/api/'):
+        if isinstance(error, HTTPException):
+            return jsonify({'success': False, 'error': error.description or error.name}), error.code
+        app.logger.error(f"Unhandled API error on {request.path}: {error}", exc_info=True)
+        return jsonify({'success': False, 'error': str(error)}), 500
+    if isinstance(error, HTTPException):
+        return error
+    raise error
 
 def _get_app_setting(key, default=''):
     """Read a persisted setting from app_settings (returns default if table/db doesn't exist yet)."""

@@ -203,57 +203,87 @@ document.addEventListener('DOMContentLoaded', function () {
         };
         updateBar();
 
+        async function reprocessOne(itemId, keepDate) {
+            const maxAttempts = 2;
+            let lastErr = 'Request failed';
+            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+                if (stopRequested) return { aborted: true };
+                activeController = new AbortController();
+                try {
+                    const resp = await fetch(`/api/reprocess/${itemId}`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf },
+                        body: JSON.stringify({ keep_existing_date: keepDate }),
+                        signal: activeController.signal,
+                    });
+                    if (resp.redirected && resp.url && resp.url.includes('/login')) {
+                        return { sessionExpired: true, error: 'Session expired — please log in again.' };
+                    }
+                    const rawText = await resp.text();
+                    let parsed = null;
+                    try {
+                        parsed = JSON.parse(rawText);
+                    } catch (_) {
+                        parsed = null;
+                    }
+                    if (parsed && typeof parsed === 'object') {
+                        if (parsed.success || (resp.status < 500 && resp.status !== 429)) {
+                            return parsed;
+                        }
+                        lastErr = parsed.error || `Server error (HTTP ${resp.status})`;
+                    } else {
+                        lastErr = resp.status === 524 || resp.status === 504
+                            ? `Request timed out (HTTP ${resp.status})`
+                            : `Non-JSON server response (HTTP ${resp.status})`;
+                    }
+                } catch (err) {
+                    if (err.name === 'AbortError') return { aborted: true };
+                    lastErr = err.message || 'Network error';
+                } finally {
+                    activeController = null;
+                }
+                if (attempt < maxAttempts && !stopRequested) {
+                    await new Promise(r => setTimeout(r, 2000));
+                }
+            }
+            return { success: false, error: lastErr };
+        }
+
         for (const item of candidates) {
             if (stopRequested) break;
-            activeController = new AbortController();
-            try {
-                const resp = await fetch(`/api/reprocess/${item.id}`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf },
-                    body: JSON.stringify({ keep_existing_date: keepDate }),
-                    signal: activeController.signal,
-                });
-                const d = await resp.json();
-                const tr = document.createElement('tr');
-                if (d.success) {
-                    okCount++;
-                    const amtChanged = d.old_amount !== null && Math.abs(Number(d.old_amount) - Number(d.amount)) > 0.005;
-                    tr.innerHTML = `
-                        <td><a href="/edit_expense/${item.id}" target="_blank" rel="noopener">${esc(d.merchant_name || item.merchant_name)}</a></td>
-                        <td class="text-nowrap small">${esc(d.date)}${d.date_locked ? ' <i class="bi bi-lock-fill text-secondary" title="Date preserved"></i>' : ''}</td>
-                        <td class="text-end fw-semibold">${amtChanged ? `<span class="text-decoration-line-through text-secondary small me-1">${fmtMoney(d.old_amount)}</span>` : ''}${fmtMoney(d.amount)}</td>
-                        <td class="text-end">${fmtMoney(d.subtotal)}</td>
-                        <td class="text-end">${fmtMoney(d.tax_amount)}</td>
-                        <td class="text-end">${fmtMoney(d.discount_amount)}</td>
-                        <td class="text-end">${fmtMoney(d.store_credit_used)}</td>
-                        <td class="text-end">${fmtMoney(d.prior_payments)}</td>
-                        <td class="small text-secondary">${esc(d.payment_notes || '—')}</td>
-                        <td><span class="badge text-bg-success">Updated</span></td>
-                    `;
-                } else {
-                    errCount++;
-                    tr.innerHTML = `
-                        <td><a href="/edit_expense/${item.id}" target="_blank" rel="noopener">${esc(item.merchant_name)}</a></td>
-                        <td class="text-nowrap small">${esc(item.date)}</td>
-                        <td colspan="7" class="small text-danger">${esc(d.error || 'Failed')}</td>
-                        <td><span class="badge text-bg-danger">Error</span></td>
-                    `;
-                }
-                $('resultsBody').prepend(tr);
-            } catch (err) {
-                if (err.name === 'AbortError') break;
+            const d = await reprocessOne(item.id, keepDate);
+            if (d.aborted) break;
+            if (d.sessionExpired) {
+                stopRequested = true;
+                alert(d.error);
+                break;
+            }
+            const tr = document.createElement('tr');
+            if (d.success) {
+                okCount++;
+                const amtChanged = d.old_amount !== null && Math.abs(Number(d.old_amount) - Number(d.amount)) > 0.005;
+                tr.innerHTML = `
+                    <td><a href="/edit_expense/${item.id}" target="_blank" rel="noopener">${esc(d.merchant_name || item.merchant_name)}</a></td>
+                    <td class="text-nowrap small">${esc(d.date)}${d.date_locked ? ' <i class="bi bi-lock-fill text-secondary" title="Date preserved"></i>' : ''}</td>
+                    <td class="text-end fw-semibold">${amtChanged ? `<span class="text-decoration-line-through text-secondary small me-1">${fmtMoney(d.old_amount)}</span>` : ''}${fmtMoney(d.amount)}</td>
+                    <td class="text-end">${fmtMoney(d.subtotal)}</td>
+                    <td class="text-end">${fmtMoney(d.tax_amount)}</td>
+                    <td class="text-end">${fmtMoney(d.discount_amount)}</td>
+                    <td class="text-end">${fmtMoney(d.store_credit_used)}</td>
+                    <td class="text-end">${fmtMoney(d.prior_payments)}</td>
+                    <td class="small text-secondary">${esc(d.payment_notes || '—')}</td>
+                    <td><span class="badge text-bg-success">Updated</span></td>
+                `;
+            } else {
                 errCount++;
-                const tr = document.createElement('tr');
                 tr.innerHTML = `
                     <td><a href="/edit_expense/${item.id}" target="_blank" rel="noopener">${esc(item.merchant_name)}</a></td>
                     <td class="text-nowrap small">${esc(item.date)}</td>
-                    <td colspan="7" class="small text-danger">${esc(err.message)}</td>
+                    <td colspan="7" class="small text-danger">${esc(d.error || 'Failed')}</td>
                     <td><span class="badge text-bg-danger">Error</span></td>
                 `;
-                $('resultsBody').prepend(tr);
-            } finally {
-                activeController = null;
             }
+            $('resultsBody').prepend(tr);
             done++;
             updateBar();
         }

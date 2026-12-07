@@ -37,7 +37,7 @@ DEFAULT_OPENROUTER_MODEL = "google/gemini-2.5-flash"
 
 
 def _extract_json_object(text: str) -> Dict:
-    """Extract and parse a JSON object from an LLM response, tolerating code fences and trailing commas."""
+    """Extract and parse a JSON object from an LLM response, tolerating code fences, trailing commas, and inch quotes."""
     cleaned = (text or "").strip()
     if not cleaned:
         raise ValueError("Empty response from vision model")
@@ -51,16 +51,29 @@ def _extract_json_object(text: str) -> Dict:
     end_idx = cleaned.rfind("}") + 1
     candidate = cleaned[start_idx:end_idx] if (start_idx != -1 and end_idx > start_idx) else cleaned
 
-    try:
-        parsed = json.loads(candidate)
-    except json.JSONDecodeError:
-        # Attempt gentle cleanup for trailing commas before } or ]
-        repaired = re.sub(r",\s*([}\]])", r"\1", candidate)
-        parsed = json.loads(repaired)
+    # Try direct parse first, then progressive gentle repairs
+    attempts = [
+        candidate,
+        # Strip trailing commas before } or ]
+        re.sub(r",\s*([}\]])", r"\1", candidate),
+    ]
+    # Also repair unescaped inch marks like 55" TV or 1/2" DRILL inside string values
+    inch_fixed = re.sub(r'(?<=[\d])"(?=\s*[A-Za-z0-9/\-])', ' in', attempts[1])
+    attempts.append(inch_fixed)
+    # Remove any raw control characters inside strings (newlines/tabs)
+    attempts.append(re.sub(r"[\x00-\x1f]+", " ", inch_fixed))
 
-    if not isinstance(parsed, dict):
-        raise ValueError("Vision model returned JSON that is not an object")
-    return parsed
+    last_err = None
+    for cand in attempts:
+        try:
+            parsed = json.loads(cand)
+            if isinstance(parsed, dict):
+                return parsed
+            last_err = ValueError("Vision model returned JSON that is not an object")
+        except json.JSONDecodeError as err:
+            last_err = err
+
+    raise last_err or ValueError("Invalid JSON from vision model")
 
 
 def _non_negative_float(val, default: float = 0.0) -> float:
@@ -124,7 +137,7 @@ class ReceiptOCRGenAI:
                 self.openai_client = OpenAI(
                     api_key=or_key,
                     base_url=OPENROUTER_BASE_URL,
-                    timeout=60.0,
+                    timeout=40.0,
                     max_retries=0,  # Handled in call_openai_with_retry with exponential backoff
                     default_headers={
                         "HTTP-Referer": os.getenv("OPENROUTER_SITE_URL", "http://localhost:5000"),
@@ -524,7 +537,7 @@ Important extraction rules:
    amount = subtotal + tax_amount - discount_amount - store_credit_used
    (Equivalently, amount = Paid Today + prior_payments.)
 10. payment_notes is a concise 1-line summary of how it was paid and any credits or layaways (e.g. "Prior layaway $100.00 · Rewards credit $50.00 · Visa *6699 $150.00"), or null if not shown.
-11. Return valid JSON only."""
+11. Escape any double quotes inside item descriptions (or write "in" instead of " for inches, e.g. "55 in TV"). Return valid JSON only."""
 
             if is_multi_photo and send_individually:
                 prompt_instructions += f"""
@@ -549,7 +562,7 @@ MULTI-PHOTO RECEIPT: the {len(images_to_send)} images are consecutive photos, in
             parsed_data = None
             response_text = ""
             last_parse_error = None
-            max_json_attempts = 3
+            max_json_attempts = 2
 
             for json_attempt in range(max_json_attempts):
                 attempt_messages = messages
@@ -558,7 +571,7 @@ MULTI-PHOTO RECEIPT: the {len(images_to_send)} images are consecutive photos, in
                         prompt_instructions
                         + "\n\nCRITICAL: Your previous response was not valid JSON. "
                           "Return ONLY one complete, valid JSON object matching the schema above, "
-                          "with no markdown fences or commentary."
+                          "with no markdown fences, no commentary, and NO unescaped double quotes inside strings."
                     )
                     attempt_messages = [
                         {
@@ -573,6 +586,7 @@ MULTI-PHOTO RECEIPT: the {len(images_to_send)} images are consecutive photos, in
                 raw_response = self.call_openai_with_retry(
                     attempt_messages,
                     model=self.default_model,
+                    max_retries=2,
                     max_tokens=4000,
                 )
                 response_text = (raw_response or "").strip()
