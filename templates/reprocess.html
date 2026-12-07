@@ -47,7 +47,7 @@
                 <div class="form-check mt-2">
                     <input class="form-check-input" type="checkbox" id="onlyMissingCheck">
                     <label class="form-check-label small" for="onlyMissingCheck">
-                        Only receipts missing breakdown / payment notes
+                        Only not yet re-processed (keeps failed &amp; flagged)
                     </label>
                 </div>
             </div>
@@ -59,14 +59,20 @@
         </div>
 
         <div class="alert alert-info py-2 px-3 small mb-3">
-            <div class="form-check form-switch mb-0">
+            <div class="form-check form-switch mb-1">
                 <input class="form-check-input" type="checkbox" role="switch" id="keepExistingDate" checked>
                 <label class="form-check-label fw-semibold" for="keepExistingDate">
                     Keep existing date (locked by default)
                 </label>
             </div>
+            <div class="form-check form-switch mb-0">
+                <input class="form-check-input" type="checkbox" role="switch" id="protectAmount" checked>
+                <label class="form-check-label fw-semibold" for="protectAmount">
+                    Protect saved total (block large unexplained swings)
+                </label>
+            </div>
             <div class="text-secondary mt-1">
-                Prevents OCR from overwriting already-saved receipt dates (OCR frequently misreads 2026 as 2023). Only uncheck if you want OCR to overwrite existing dates.
+                Prevents OCR from overwriting saved dates or corrupting totals on illegible receipts. Previous values are also saved to history before any update.
             </div>
         </div>
 
@@ -176,6 +182,7 @@ document.addEventListener('DOMContentLoaded', function () {
     $('startBtn').addEventListener('click', async function () {
         if (running || candidates.length === 0) return;
         const keepDate = $('keepExistingDate').checked;
+        const protectAmt = $('protectAmount').checked;
         if (!keepDate && !confirm('You unchecked "Keep existing date". OCR may overwrite saved receipt dates. Continue?')) {
             return;
         }
@@ -213,7 +220,7 @@ document.addEventListener('DOMContentLoaded', function () {
                     const resp = await fetch(`/api/reprocess/${itemId}`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrf },
-                        body: JSON.stringify({ keep_existing_date: keepDate }),
+                        body: JSON.stringify({ keep_existing_date: keepDate, protect_amount: protectAmt }),
                         signal: activeController.signal,
                     });
                     if (resp.redirected && resp.url && resp.url.includes('/login')) {
@@ -273,6 +280,14 @@ document.addEventListener('DOMContentLoaded', function () {
                     <td class="text-end">${fmtMoney(d.prior_payments)}</td>
                     <td class="small text-secondary">${esc(d.payment_notes || '—')}</td>
                     <td><span class="badge text-bg-success">Updated</span></td>
+                `;
+            } else if (d.flagged) {
+                errCount++;
+                tr.innerHTML = `
+                    <td><a href="/edit_expense/${item.id}" target="_blank" rel="noopener">${esc(item.merchant_name)}</a></td>
+                    <td class="text-nowrap small">${esc(item.date)}</td>
+                    <td colspan="7" class="small text-warning-emphasis">${esc(d.error || 'Flagged for manual review')}</td>
+                    <td><span class="badge text-bg-warning">Flagged</span></td>
                 `;
             } else {
                 errCount++;

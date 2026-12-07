@@ -372,6 +372,24 @@ def init_db():
         )
     ''')
 
+    # History snapshots saved before batch re-processing overwrites an expense
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS expense_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            expense_id INTEGER NOT NULL,
+            old_date DATE,
+            old_amount REAL,
+            old_subtotal REAL,
+            old_tax_amount REAL,
+            old_discount_amount REAL,
+            old_store_credit_used REAL,
+            old_prior_payments REAL,
+            old_payment_notes TEXT,
+            reason TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    ''')
+
     # Add additional columns if they don't exist (handle each separately so one failure doesn't stop the rest)
     for col_sql in [
         'ALTER TABLE expenses ADD COLUMN location TEXT',
@@ -382,6 +400,7 @@ def init_db():
         'ALTER TABLE expenses ADD COLUMN store_credit_used REAL DEFAULT 0',
         'ALTER TABLE expenses ADD COLUMN prior_payments REAL DEFAULT 0',
         'ALTER TABLE expenses ADD COLUMN payment_notes TEXT',
+        'ALTER TABLE expenses ADD COLUMN reprocessed_at TIMESTAMP',
         'ALTER TABLE expenses ADD COLUMN tax_rate REAL',
         'ALTER TABLE expenses ADD COLUMN raw_json TEXT'
     ]:
@@ -3100,7 +3119,7 @@ def api_reprocess_candidates():
         sql += ' AND strftime("%Y", date) = ?'
         params.append(year)
     if only_missing:
-        sql += ' AND (subtotal IS NULL OR payment_notes IS NULL OR TRIM(payment_notes) = "")'
+        sql += ' AND (reprocessed_at IS NULL AND (payment_notes IS NULL OR TRIM(payment_notes) = ""))'
     sql += ' ORDER BY date DESC, id DESC'
 
     conn = sqlite3.connect('receipts.db')
@@ -3138,6 +3157,11 @@ def api_reprocess_expense(expense_id):
     """Re-process one stored receipt in-place (preserves expense ID and locks date by default)."""
     payload = request.get_json(silent=True) or {}
     keep_existing_date = _parse_keep_existing_date(payload, default=True)
+    protect_amount = payload.get('protect_amount', True)
+    if isinstance(protect_amount, str):
+        protect_amount = protect_amount.strip().lower() not in ('0', 'false', 'no', 'off', '')
+    else:
+        protect_amount = bool(protect_amount)
 
     conn = sqlite3.connect('receipts.db')
     conn.row_factory = sqlite3.Row
@@ -3205,6 +3229,51 @@ def api_reprocess_expense(expense_id):
         except (ValueError, TypeError):
             final_amount = row['amount']
 
+        # Amount-change safety guard: block suspicious wild swings (e.g. illegible receipt)
+        old_amt = float(row['amount'] or 0)
+        if protect_amount and old_amt > 0 and final_amount is not None:
+            diff = final_amount - old_amt
+            abs_diff = abs(diff)
+            pct_diff = abs_diff / old_amt
+            explained_by_credit = (
+                store_credit_val > 0
+                and abs(diff + store_credit_val) <= 2.0
+                and store_credit_val <= old_amt * 0.75
+                and bool(payment_notes_val)
+            )
+            explained_by_prior = (
+                prior_payments_val > 0
+                and abs(diff - prior_payments_val) <= 2.0
+                and bool(payment_notes_val)
+            )
+            if abs_diff > 25.0 and pct_diff > 0.30 and not (explained_by_credit or explained_by_prior):
+                return jsonify({
+                    'success': False,
+                    'flagged': True,
+                    'id': expense_id,
+                    'merchant_name': row['merchant_name'],
+                    'date': final_date,
+                    'old_amount': old_amt,
+                    'proposed_amount': final_amount,
+                    'error': (
+                        f'Blocked large total change (${old_amt:.2f} → ${final_amount:.2f}; '
+                        f'credit=${store_credit_val:.2f}, prior=${prior_payments_val:.2f}) — review manually'
+                    ),
+                })
+
+        # Save snapshot to expense_history before overwriting so nothing is ever lost
+        conn.execute('''
+            INSERT INTO expense_history (
+                expense_id, old_date, old_amount, old_subtotal, old_tax_amount,
+                old_discount_amount, old_store_credit_used, old_prior_payments,
+                old_payment_notes, reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (
+            expense_id, row['date'], row['amount'], row['subtotal'], row['tax_amount'],
+            row['discount_amount'], row['store_credit_used'], row['prior_payments'],
+            row['payment_notes'], 'batch_reprocess',
+        ))
+
         # In-place UPDATE preserves expense.id (eBay Dashboard source_id stays intact)
         conn.execute('''
             UPDATE expenses
@@ -3217,7 +3286,8 @@ def api_reprocess_expense(expense_id):
                 prior_payments = ?,
                 payment_notes = ?,
                 tax_rate = ?,
-                raw_json = ?
+                raw_json = ?,
+                reprocessed_at = CURRENT_TIMESTAMP
             WHERE id = ? AND user_id = ?
         ''', (
             final_date,
