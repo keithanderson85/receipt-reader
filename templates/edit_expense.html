@@ -17,10 +17,13 @@
     {% set subtotal_prefill = subtotal_calc.total %}
 {% endif %}
 {% set subtotal_value = "%.2f"|format(subtotal_prefill|float) if subtotal_prefill not in (None, '') else '' %}
+{% set receipt_total_value = "%.2f"|format(ocr_result.get('receipt_total')|float) if ocr_result.get('receipt_total') not in (None, '') else '' %}
 {% set discount_value = "%.2f"|format(ocr_result.get('discount_amount')|float) if ocr_result.get('discount_amount') not in (None, '') else '' %}
 {% set store_credit_value = "%.2f"|format(ocr_result.get('store_credit_used')|float) if ocr_result.get('store_credit_used') not in (None, '') else '' %}
 {% set prior_payments_value = "%.2f"|format(ocr_result.get('prior_payments')|float) if ocr_result.get('prior_payments') not in (None, '') else '' %}
 {% set payment_notes_value = ocr_result.get('payment_notes') if ocr_result.get('payment_notes') not in (None, '') else '' %}
+{% set store_number_value = ocr_result.get('store_number') if ocr_result.get('store_number') not in (None, '') else '' %}
+{% set transaction_number_value = ocr_result.get('transaction_number') if ocr_result.get('transaction_number') not in (None, '') else '' %}
 {% set tax_value = "%.2f"|format(ocr_result.get('tax_amount')|float) if ocr_result.get('tax_amount') not in (None, '') else '' %}
 {% set tax_rate_value = ocr_result.get('tax_rate') if ocr_result.get('tax_rate') not in (None, '') else '' %}
 {% set duplicates = ocr_result.get('duplicates') if not editing else none %}
@@ -189,6 +192,17 @@
                     {% if form.category.errors %}<div class="text-danger small">{{ form.category.errors[0] }}</div>{% endif %}
                 </div>
 
+                <div class="row g-3 mb-3">
+                    <div class="col-6">
+                        {{ form.store_number.label(class="form-label") }}
+                        {{ form.store_number(class="form-control", value=store_number_value, placeholder="e.g. 14205 or 2027") }}
+                    </div>
+                    <div class="col-6">
+                        {{ form.transaction_number.label(class="form-label") }}
+                        {{ form.transaction_number(class="form-control", value=transaction_number_value, placeholder="e.g. 1115977399") }}
+                    </div>
+                </div>
+
                 <div>
                     <div class="d-flex justify-content-between align-items-center mb-1">
                         {{ form.address.label(class="form-label mb-0") }}
@@ -234,8 +248,16 @@
 
             {# Totals #}
             <div class="card mb-3"><div class="card-body">
-                <h2 class="section-title">Totals</h2>
+                <h2 class="section-title">Totals &amp; payment breakdown</h2>
                 <div class="row g-3">
+                    <div class="col-6">
+                        {{ form.receipt_total.label(class="form-label") }}
+                        <div class="input-group"><span class="input-group-text">$</span>{{ form.receipt_total(class="form-control fw-semibold", value=receipt_total_value, inputmode="decimal", placeholder="0.00") }}</div>
+                    </div>
+                    <div class="col-6">
+                        {{ form.payment_method.label(class="form-label") }}
+                        {{ form.payment_method(class="form-select") }}
+                    </div>
                     <div class="col-6">
                         {{ form.subtotal.label(class="form-label") }}
                         <div class="input-group"><span class="input-group-text">$</span>{{ form.subtotal(class="form-control", value=subtotal_value, inputmode="decimal") }}</div>
@@ -262,7 +284,7 @@
                     </div>
                     <div class="col-12">
                         {{ form.payment_notes.label(class="form-label") }}
-                        {{ form.payment_notes(class="form-control", value=payment_notes_value, placeholder="e.g. Prior layaway $100.00 · Store points $50.00 · Visa *6699 $150.00") }}
+                        {{ form.payment_notes(class="form-control", value=payment_notes_value, placeholder="e.g. LAYAWAY REDEEM · Total $220.86 · Prev. Paymnts $20.40 · VISA/MC $200.46") }}
                     </div>
                 </div>
             </div></div>

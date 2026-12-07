@@ -110,10 +110,10 @@
                     <tr class="small text-secondary">
                         <th>Receipt</th>
                         <th>Date</th>
-                        <th class="text-end">Total Paid</th>
-                        <th class="text-end">Subtotal</th>
-                        <th class="text-end">Tax</th>
-                        <th class="text-end">Discount</th>
+                        <th>Store #</th>
+                        <th class="text-end">Receipt Total</th>
+                        <th class="text-end">Paid Today</th>
+                        <th>Method</th>
                         <th class="text-end">Credit</th>
                         <th class="text-end">Prior Pmt</th>
                         <th>Payment Notes</th>
@@ -272,10 +272,10 @@ document.addEventListener('DOMContentLoaded', function () {
                 tr.innerHTML = `
                     <td><a href="/edit_expense/${item.id}" target="_blank" rel="noopener">${esc(d.merchant_name || item.merchant_name)}</a></td>
                     <td class="text-nowrap small">${esc(d.date)}${d.date_locked ? ' <i class="bi bi-lock-fill text-secondary" title="Date preserved"></i>' : ''}</td>
+                    <td class="small text-nowrap">${esc(d.store_number || '—')}</td>
+                    <td class="text-end">${fmtMoney(d.receipt_total)}</td>
                     <td class="text-end fw-semibold">${amtChanged ? `<span class="text-decoration-line-through text-secondary small me-1">${fmtMoney(d.old_amount)}</span>` : ''}${fmtMoney(d.amount)}</td>
-                    <td class="text-end">${fmtMoney(d.subtotal)}</td>
-                    <td class="text-end">${fmtMoney(d.tax_amount)}</td>
-                    <td class="text-end">${fmtMoney(d.discount_amount)}</td>
+                    <td class="small text-capitalize">${esc(d.payment_method || '—')}</td>
                     <td class="text-end">${fmtMoney(d.store_credit_used)}</td>
                     <td class="text-end">${fmtMoney(d.prior_payments)}</td>
                     <td class="small text-secondary">${esc(d.payment_notes || '—')}</td>

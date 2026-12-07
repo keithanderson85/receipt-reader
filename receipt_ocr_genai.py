@@ -370,9 +370,13 @@ class ReceiptOCRGenAI:
             'raw_text': f'Receipt processing temporarily unavailable.\nError: {error_message}\nFilename: {filename}',
             'merchant_name': 'Processing Unavailable',
             'amount': None,
+            'receipt_total': 0.0,
             'store_credit_used': 0.0,
             'prior_payments': 0.0,
-            'payment_notes': None,
+            'payment_method': '',
+            'payment_notes': '',
+            'store_number': '',
+            'transaction_number': '',
             'date': receipt_date or datetime.now().date(),
             'items': [{
                 'description': 'Receipt processing temporarily unavailable due to server issues',
@@ -389,7 +393,7 @@ class ReceiptOCRGenAI:
 
 {"merchant_name": "store name", "amount": 15.99, "date": "YYYY-MM-DD"}
 
-- amount is the total out-of-pocket cost for the purchase (subtotal + tax - discounts - store/rewards credit). INCLUDE any previous layaway payments/deposits in amount (do NOT subtract prior layaway payments).
+- amount is Paid Today at the register (the exact card/cash tender paid today: receipt_total - store_credit_used - prior_payments), as a number.
 - date is the transaction date.
 - If there are several images they are the top and the bottom of ONE receipt: combine them.
 - Use null for anything you cannot read. JSON only."""
@@ -497,13 +501,14 @@ class ReceiptOCRGenAI:
                     }
                 })
 
-            prompt_instructions = """Analyze this receipt image (which may have one or multiple pages/parts) and extract all financial, payment, and item details in exact JSON format:
+            prompt_instructions = """Analyze this receipt image (which may have one or multiple pages/parts) and extract all financial, payment, store, and item details in exact JSON format:
 
 {
     "merchant_name": "name of the business/store",
     "address": "full street address of the store (e.g. '123 Main St, Reno, NV 89501')",
     "location": "city and state of the store (e.g. 'Reno, NV' or 'Sparks, NV')",
-    "amount": 15.99,
+    "store_number": "numeric store code that appears on bank statements (e.g. '2027' or '14205'), or ''",
+    "transaction_number": "receipt Transaction: or Trans# ID (e.g. '2292856569' or '1115977399'), or ''",
     "date": "YYYY-MM-DD",
     "items": [
         {
@@ -514,30 +519,57 @@ class ReceiptOCRGenAI:
             "discount": 0
         }
     ],
-    "subtotal": 14.74,
-    "tax_amount": 1.25,
+    "subtotal": 204.00,
+    "tax_amount": 16.86,
     "tax_rate": 8.25,
     "discount_amount": 0,
     "extra_discount": 0,
+    "receipt_total": 220.86,
     "store_credit_used": 0,
-    "prior_payments": 0,
-    "payment_notes": "Visa *1234 $15.99"
+    "prior_payments": 20.40,
+    "amount": 200.46,
+    "payment_method": "card",
+    "payment_notes": "LAYAWAY REDEEM · Total $220.86 · Prev. Paymnts $20.40 · VISA/MC $200.46"
 }
 
 Important extraction rules:
 1. Extract ALL line items across all visible pages/sections in sequential order.
 2. If quantity is specified (e.g. "3 @ $2.50" or "2 x $5.00"), set quantity and per-unit price correctly.
 3. If an item line begins with a count (e.g. "6 Men's Shoes"), set quantity=6.
-4. subtotal is the sum of items BEFORE tax and before discounts/credits/prior payments.
-5. tax_amount must be the actual tax charged (0 for tax-exempt or thrift purchases).
-6. discount_amount is total markdowns, coupons, or promotional discounts (positive number, 0 if none). Do NOT lump store credit or prior layaway payments into discount_amount.
-7. store_credit_used is any store credit, rewards credit, or loyalty/reward points applied at checkout (e.g. Metro Pawn rewards credit; positive number, 0 if none). These are NOT counted in amount.
-8. prior_payments is any previous layaway payments, partial payments, or deposits already paid on earlier dates (e.g. Cash America / Super Pawn previous payment; positive number, 0 if none). Record this amount here AND still include it in amount below.
-9. amount MUST be the total out-of-pocket cost (COGS) — INCLUDING prior_payments (layaways/deposits), and EXCLUDING discount_amount and store_credit_used (rewards points):
-   amount = subtotal + tax_amount - discount_amount - store_credit_used
-   (Equivalently, amount = Paid Today + prior_payments.)
-10. payment_notes is a concise 1-line summary of how it was paid and any credits or layaways (e.g. "Prior layaway $100.00 · Rewards credit $50.00 · Visa *6699 $150.00"), or null if not shown.
-11. Escape any double quotes inside item descriptions (or write "in" instead of " for inches, e.g. "55 in TV"). Return valid JSON only."""
+4. subtotal is merchandise subtotal BEFORE tax.
+5. tax_amount is sales tax ("Tax" or "Tax/Shipping"; 0 for tax-exempt/thrift).
+6. discount_amount is coupons/markdowns (positive number, 0 if none). Do NOT lump store credit or prior payments here.
+7. receipt_total is the gross receipt Total BEFORE store credits or prior payments (Subtotal + Tax - Discount).
+8. store_credit_used is rewards points, store credit, or trade-in credit applied (positive number, 0 if none).
+9. prior_payments is earlier layaway deposits / previous payments ("Prev. Paymnts"; positive number, 0 if none).
+10. amount MUST be Paid Today at the register — the exact card or cash tender paid today:
+    amount = receipt_total - store_credit_used - prior_payments
+11. payment_method MUST be one of: "card", "cash", "mixed", or "other".
+
+Format A — Cash America / Super Pawn receipts:
+- Header shows store number like "Cash America #2027" -> set store_number = "2027".
+- Top-right shows receipt type (e.g. "LAYAWAY REDEEM", "LAYAWAY PAYMENT", "SALE") and "Transaction: 2292856569" -> store ID in transaction_number.
+- Bottom-right math block:
+  - "Subtotal" -> subtotal
+  - "Tax" -> tax_amount
+  - "Total" -> receipt_total
+  - "Prev. Paymnts" -> prior_payments
+  - "VISA/MC" (or "Debit" / "Credit") -> amount and payment_method = "card". Only set payment_method = "cash" if paid by actual cash tender (do NOT confuse "Change: Cash .00" with cash payment). If both card and cash tender are paid, set "mixed".
+  - Build payment_notes concisely, e.g. "LAYAWAY REDEEM · Total $220.86 · Prev. Paymnts $20.40 · VISA/MC $200.46".
+
+Format B — Metro Pawn / EZPAWN receipts:
+- Header shows "Metro Pawn #E0205" or "EZPAWN #E0114".
+- IMPORTANT store_number rule: Look at the 12-digit item SKU numbers on the receipt (e.g. "142059168306", "142059164256") — the FIRST 5 DIGITS ("14205") are the exact store number printed on bank statements ("METRO PAWN 14205"). Extract that 5-digit prefix into store_number when present!
+- "Trans#: 1115977399" -> transaction_number.
+- "Transaction(s) Summary" at the bottom:
+  - "Subtotal" -> subtotal
+  - "Tax/Shipping" -> tax_amount
+  - "Total" -> receipt_total
+  - "Tender Type: Rewards credit Inflow" -> store_credit_used
+  - "Tender Type: Credit Card Inflow" (or Debit Card Inflow) -> amount and payment_method = "card" (if "Cash Inflow", set "cash"; if both card and cash inflow, set "mixed").
+  - Build payment_notes concisely, e.g. "Total $873.70 · Rewards credit $16.00 · Credit Card $857.70".
+
+12. Escape any double quotes inside item descriptions (or write "in" instead of " for inches, e.g. "55 in TV"). Return valid JSON only."""
 
             if is_multi_photo and send_individually:
                 prompt_instructions += f"""
@@ -640,28 +672,112 @@ MULTI-PHOTO RECEIPT: the {len(images_to_send)} images are consecutive photos, in
 
             store_credit_used = _non_negative_float(parsed_data.get('store_credit_used'), 0.0)
             prior_payments = _non_negative_float(parsed_data.get('prior_payments'), 0.0)
+            subtotal_val = _non_negative_float(parsed_data.get('subtotal'), None)
+            tax_val = _non_negative_float(parsed_data.get('tax_amount'), 0.0)
+            discount_val = _non_negative_float(parsed_data.get('discount_amount'), 0.0) or round(item_level_discount, 2)
+            receipt_total_val = _non_negative_float(parsed_data.get('receipt_total'), None)
+            amount_val = _non_negative_float(parsed_data.get('amount'), None)
+
             raw_payment_notes = parsed_data.get('payment_notes')
-            payment_notes = str(raw_payment_notes).strip() if raw_payment_notes else None
-            if payment_notes and payment_notes.lower() in ('null', 'none', 'n/a'):
-                payment_notes = None
+            payment_notes = str(raw_payment_notes).strip() if raw_payment_notes else ''
+            if payment_notes.lower() in ('null', 'none', 'n/a'):
+                payment_notes = ''
+
+            # Normalize payment_method to card / cash / mixed / other / ""
+            raw_pm = str(parsed_data.get('payment_method') or '').strip().lower()
+            if raw_pm in ('card', 'cash', 'mixed', 'other'):
+                payment_method = raw_pm
+            elif any(w in raw_pm for w in ('visa', 'mc', 'master', 'debit', 'credit', 'amex', 'discover', 'card')):
+                payment_method = 'card'
+            elif 'cash' in raw_pm:
+                payment_method = 'cash'
+            elif 'mix' in raw_pm or 'split' in raw_pm:
+                payment_method = 'mixed'
+            elif raw_pm and raw_pm not in ('null', 'none', 'n/a'):
+                payment_method = 'other'
+            else:
+                payment_method = ''
+
+            # Extract / normalize store_number & transaction_number
+            raw_store_num = str(parsed_data.get('store_number') or '').strip().lstrip('#')
+            if raw_store_num.lower() in ('null', 'none', 'n/a'):
+                raw_store_num = ''
+            raw_trans_num = str(parsed_data.get('transaction_number') or '').strip().lstrip('#')
+            if raw_trans_num.lower() in ('null', 'none', 'n/a'):
+                raw_trans_num = ''
+
+            merchant_raw = str(parsed_data.get('merchant_name') or '').strip()
+            merchant_low = merchant_raw.lower()
+
+            # Format B deterministic rule: Metro Pawn / EZPAWN 12-digit SKU prefix -> 5-digit bank-statement store_number
+            if any(k in merchant_low for k in ('metro pawn', 'ezpawn', 'ez pawn')):
+                for it in items_list:
+                    sku_digits = re.sub(r'\D', '', str(it.get('sku') or ''))
+                    if len(sku_digits) == 12:
+                        raw_store_num = sku_digits[:5]
+                        break
+            elif not raw_store_num:
+                # Format A deterministic fallback: Cash America / Super Pawn "#2027" or SKU "2027-..."
+                m_hash = re.search(r'#\s*(\d{3,6})\b', merchant_raw)
+                if m_hash:
+                    raw_store_num = m_hash.group(1)
+                else:
+                    for it in items_list:
+                        m_sku = re.match(r'^(\d{3,6})-', str(it.get('sku') or '').strip())
+                        if m_sku:
+                            raw_store_num = m_sku.group(1)
+                            break
+
+            # Compute receipt_total if omitted
+            if receipt_total_val is None or (receipt_total_val == 0 and subtotal_val):
+                if subtotal_val is not None:
+                    receipt_total_val = round(max(0.0, subtotal_val + tax_val - discount_val), 2)
+                elif amount_val is not None:
+                    receipt_total_val = round(amount_val + store_credit_used + prior_payments, 2)
+                else:
+                    receipt_total_val = 0.0
+
+            # Validation rule: verify abs((receipt_total - store_credit_used - prior_payments) - amount) <= 0.05
+            if receipt_total_val > 0 and amount_val is not None:
+                expected_paid_today = round(max(0.0, receipt_total_val - store_credit_used - prior_payments), 2)
+                if abs(expected_paid_today - amount_val) > 0.05:
+                    # If model returned gross receipt_total as amount despite credits/prior_payments, correct amount to Paid Today
+                    if (store_credit_used > 0 or prior_payments > 0) and abs(amount_val - receipt_total_val) <= 0.05:
+                        logger.info(
+                            f"Adjusting amount from gross total {amount_val} to Paid Today {expected_paid_today} "
+                            f"(credit={store_credit_used}, prior={prior_payments})"
+                        )
+                        amount_val = expected_paid_today
+                    else:
+                        logger.warning(
+                            f"Receipt math check mismatch: receipt_total({receipt_total_val}) - "
+                            f"credit({store_credit_used}) - prior({prior_payments}) = {expected_paid_today} "
+                            f"vs amount({amount_val})"
+                        )
+            elif receipt_total_val > 0 and amount_val is None:
+                amount_val = round(max(0.0, receipt_total_val - store_credit_used - prior_payments), 2)
 
             method_prefix = "openrouter_vision" if self.provider == "openrouter" else "gpt_vision"
 
             result = {
                 'raw_text': response_text,
-                'merchant_name': parsed_data.get('merchant_name', ''),
+                'merchant_name': merchant_raw,
                 'address': parsed_data.get('address', ''),
                 'location': parsed_data.get('location', ''),
-                'amount': parsed_data.get('amount'),
+                'store_number': raw_store_num,
+                'transaction_number': raw_trans_num,
+                'amount': amount_val,
+                'receipt_total': receipt_total_val,
                 'date': parsed_data.get('date'),
                 'items': items_list,
-                'tax_amount': parsed_data.get('tax_amount', 0),
+                'tax_amount': tax_val,
                 'tax_rate': parsed_data.get('tax_rate'),
-                'discount_amount': parsed_data.get('discount_amount', 0) or item_level_discount,
+                'discount_amount': discount_val,
                 'store_credit_used': store_credit_used,
                 'prior_payments': prior_payments,
+                'payment_method': payment_method,
                 'payment_notes': payment_notes,
-                'subtotal': parsed_data.get('subtotal'),
+                'subtotal': subtotal_val if subtotal_val is not None else 0.0,
                 'page_count': page_count,
                 'is_multipage': page_count > 1,
                 'photo_notes': photo_notes,
@@ -718,34 +834,12 @@ MULTI-PHOTO RECEIPT: the {len(images_to_send)} images are consecutive photos, in
                     except ValueError:
                         pass
 
-            # Safeguard: if OCR returned only "Paid Today" (subtracting prior_payments) on a layaway receipt,
-            # add prior_payments back so `amount` always reflects total out-of-pocket cost (COGS).
-            if (
-                result.get('subtotal') is not None
-                and result.get('amount') is not None
-                and float(result.get('prior_payments') or 0) > 0
-            ):
-                try:
-                    sub_f = float(result['subtotal'])
-                    tax_f = float(result.get('tax_amount') or 0)
-                    disc_f = float(result.get('discount_amount') or 0)
-                    cred_f = float(result.get('store_credit_used') or 0)
-                    prior_f = float(result.get('prior_payments') or 0)
-                    amt_f = float(result['amount'])
-                    expected_total = round(sub_f + tax_f - disc_f - cred_f, 2)
-                    expected_paid_today = round(expected_total - prior_f, 2)
-                    if abs(amt_f - expected_paid_today) <= 0.02 and abs(amt_f - expected_total) > 0.02:
-                        result['amount'] = expected_total
-                except Exception:
-                    pass
-
-            if (result.get('subtotal') is not None) and (result.get('amount') is not None):
+            if (result.get('subtotal') is not None) and (result.get('receipt_total') is not None) and result['receipt_total'] > 0:
                 try:
                     derived_discount = (
                         float(result['subtotal'])
                         + float(result['tax_amount'] or 0)
-                        - float(result.get('store_credit_used') or 0)
-                    ) - float(result['amount'])
+                    ) - float(result['receipt_total'])
                     if derived_discount > float(result['discount_amount'] or 0) + 0.009:
                         result['discount_amount'] = round(derived_discount, 2)
                 except Exception:

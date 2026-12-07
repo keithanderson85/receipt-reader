@@ -82,16 +82,27 @@
     {% for e in expenses %}
     <a href="{{ url_for('edit_expense', expense_id=e[0]) }}" class="row-item">
         <span class="row-main">
-            <div class="row-title">{{ e[1] }}</div>
+            <div class="row-title">
+                {{ e[1] }}
+                {% if e[19] %}<span class="badge text-bg-light border fw-normal ms-1">#{{ e[19] }}</span>{% endif %}
+            </div>
             <div class="row-meta">
                 <span class="category-tag cat-{{ e[4] }}">{{ cat_short.get(e[4], e[4]) }}</span>
                 <span>{{ e[3] }}</span>
+                {% if e[17] %}<span class="badge text-bg-light border text-capitalize">{{ e[17] }}</span>{% endif %}
                 {% if e[13] %}<span><i class="bi bi-list-ul"></i> {{ e[13] }} item{{ '' if e[13] == 1 else 's' }}</span>{% endif %}
+                {% if e[15] and e[15] > 0 %}<span class="text-info-emphasis">Credit ${{ "%.2f"|format(e[15]) }}</span>{% endif %}
+                {% if e[16] and e[16] > 0 %}<span class="text-warning-emphasis">Prior ${{ "%.2f"|format(e[16]) }}</span>{% endif %}
                 {% if e[11] %}<span class="text-truncate"><i class="bi bi-geo-alt"></i> {{ e[11] }}</span>{% endif %}
                 {% if not e[6] %}<span class="text-muted"><i class="bi bi-file-earmark-x"></i> No receipt</span>{% endif %}
             </div>
         </span>
-        <span class="row-amount">${{ "{:,.2f}".format(e[2]) }}</span>
+        <span class="row-amount text-end">
+            <div>${{ "{:,.2f}".format(e[2]) }}</div>
+            {% if e[14] and (e[14] - e[2])|abs > 0.01 %}
+            <div class="small text-secondary fw-normal" style="font-size:.72rem;">Total ${{ "{:,.2f}".format(e[14]) }}</div>
+            {% endif %}
+        </span>
     </a>
     {% endfor %}
 </div>

@@ -212,18 +212,30 @@ class ReceiptForm(FlaskForm):
     ])
     submit = SubmitField('Upload and Process')
 
+PAYMENT_METHOD_CHOICES = [
+    ('', '— Select —'),
+    ('card', 'Card'),
+    ('cash', 'Cash'),
+    ('mixed', 'Mixed (Card + Cash)'),
+    ('other', 'Other'),
+]
+
 class ExpenseForm(FlaskForm):
     merchant_name = StringField('Merchant Name', validators=[DataRequired()])
     location = StringField('Location (City, State)', validators=[Optional()])
     address = StringField('Full Address', validators=[Optional()])
-    amount = FloatField('Amount (Total Paid / COGS)', validators=[InputRequired(), NumberRange(min=0)])
+    store_number = StringField('Store #', validators=[Optional(), Length(max=50)])
+    transaction_number = StringField('Transaction #', validators=[Optional(), Length(max=100)])
+    amount = FloatField('Paid Today / CC Charge', validators=[InputRequired(), NumberRange(min=0)])
     date = DateField('Date', validators=[DataRequired()], default=date.today)
     category = SelectField('Category', choices=EXPENSE_CATEGORIES, validators=[DataRequired()])
+    receipt_total = FloatField('Receipt Total', validators=[Optional(), NumberRange(min=0)])
     subtotal = FloatField('Subtotal', validators=[Optional(), NumberRange(min=0)])
     tax_amount = FloatField('Tax Amount', validators=[Optional(), NumberRange(min=0)])
     discount_amount = FloatField('Discount', validators=[Optional(), NumberRange(min=0)])
-    store_credit_used = FloatField('Store Credit Used', validators=[Optional(), NumberRange(min=0)])
-    prior_payments = FloatField('Prior Payments (Layaway / Deposit)', validators=[Optional(), NumberRange(min=0)])
+    store_credit_used = FloatField('Store Credit / Rewards', validators=[Optional(), NumberRange(min=0)])
+    prior_payments = FloatField('Previous Payments (Layaway)', validators=[Optional(), NumberRange(min=0)])
+    payment_method = SelectField('Payment Method', choices=PAYMENT_METHOD_CHOICES, validators=[Optional()])
     payment_notes = StringField('Payment Notes', validators=[Optional(), Length(max=500)])
     tax_rate = FloatField('Tax Rate (%)', validators=[Optional(), NumberRange(min=0)])
     raw_json = HiddenField('Raw JSON')
@@ -305,12 +317,17 @@ def init_db():
             description TEXT,
             receipt_filename TEXT,
             file_hash TEXT,
-            subtotal REAL,
-            tax_amount REAL,
-            discount_amount REAL,
+            subtotal REAL DEFAULT 0,
+            tax_amount REAL DEFAULT 0,
+            receipt_total REAL DEFAULT 0,
+            discount_amount REAL DEFAULT 0,
             store_credit_used REAL DEFAULT 0,
             prior_payments REAL DEFAULT 0,
-            payment_notes TEXT,
+            payment_method TEXT DEFAULT '',
+            payment_notes TEXT DEFAULT '',
+            store_number TEXT DEFAULT '',
+            transaction_number TEXT DEFAULT '',
+            reprocessed_at TIMESTAMP,
             tax_rate REAL,
             raw_json TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -394,15 +411,23 @@ def init_db():
     for col_sql in [
         'ALTER TABLE expenses ADD COLUMN location TEXT',
         'ALTER TABLE expenses ADD COLUMN address TEXT',
-        'ALTER TABLE expenses ADD COLUMN subtotal REAL',
-        'ALTER TABLE expenses ADD COLUMN tax_amount REAL',
-        'ALTER TABLE expenses ADD COLUMN discount_amount REAL',
+        'ALTER TABLE expenses ADD COLUMN subtotal REAL DEFAULT 0',
+        'ALTER TABLE expenses ADD COLUMN tax_amount REAL DEFAULT 0',
+        'ALTER TABLE expenses ADD COLUMN receipt_total REAL DEFAULT 0',
+        'ALTER TABLE expenses ADD COLUMN discount_amount REAL DEFAULT 0',
         'ALTER TABLE expenses ADD COLUMN store_credit_used REAL DEFAULT 0',
         'ALTER TABLE expenses ADD COLUMN prior_payments REAL DEFAULT 0',
-        'ALTER TABLE expenses ADD COLUMN payment_notes TEXT',
+        "ALTER TABLE expenses ADD COLUMN payment_method TEXT DEFAULT ''",
+        "ALTER TABLE expenses ADD COLUMN payment_notes TEXT DEFAULT ''",
+        "ALTER TABLE expenses ADD COLUMN store_number TEXT DEFAULT ''",
+        "ALTER TABLE expenses ADD COLUMN transaction_number TEXT DEFAULT ''",
         'ALTER TABLE expenses ADD COLUMN reprocessed_at TIMESTAMP',
         'ALTER TABLE expenses ADD COLUMN tax_rate REAL',
-        'ALTER TABLE expenses ADD COLUMN raw_json TEXT'
+        'ALTER TABLE expenses ADD COLUMN raw_json TEXT',
+        'ALTER TABLE expense_history ADD COLUMN old_receipt_total REAL',
+        "ALTER TABLE expense_history ADD COLUMN old_payment_method TEXT DEFAULT ''",
+        "ALTER TABLE expense_history ADD COLUMN old_store_number TEXT DEFAULT ''",
+        "ALTER TABLE expense_history ADD COLUMN old_transaction_number TEXT DEFAULT ''"
     ]:
         try:
             cursor.execute(col_sql)
@@ -1450,8 +1475,9 @@ def _build_scan_entry(ocr_result, user_id, file_hash, filename):
     date_val = ocr_result.get('date')
     if hasattr(date_val, 'isoformat'):
         date_val = date_val.isoformat()
-    entry = {k: ocr_result.get(k) for k in ('address', 'subtotal', 'tax_amount', 'tax_rate', 'discount_amount',
-                                            'store_credit_used', 'prior_payments', 'payment_notes',
+    entry = {k: ocr_result.get(k) for k in ('address', 'subtotal', 'tax_amount', 'receipt_total', 'tax_rate',
+                                            'discount_amount', 'store_credit_used', 'prior_payments',
+                                            'payment_method', 'payment_notes', 'store_number', 'transaction_number',
                                             'raw_text', 'method', 'page_count', 'is_multipage')}
     entry.update({
         'merchant_name': merchant, 'location': location, 'location_match': location_match, 'category': category,
@@ -1572,14 +1598,21 @@ def _insert_expense_from_entry(conn, user_id, entry, filename, file_hash):
     cursor = conn.cursor()
     cursor.execute('''
         INSERT INTO expenses (user_id, merchant_name, location, address, amount, date, category, description,
-                              receipt_filename, file_hash, subtotal, tax_amount, discount_amount,
-                              store_credit_used, prior_payments, payment_notes, tax_rate, raw_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                              receipt_filename, file_hash, subtotal, tax_amount, receipt_total, discount_amount,
+                              store_credit_used, prior_payments, payment_method, payment_notes,
+                              store_number, transaction_number, tax_rate, raw_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ''', (user_id, entry['merchant_name'], entry.get('location'), entry.get('address'), entry['amount'], entry['date'],
-          entry.get('category') or 'other', entry.get('description'), filename, file_hash, entry.get('subtotal'),
-          entry.get('tax_amount'), entry.get('discount_amount') or 0,
+          entry.get('category') or 'other', entry.get('description'), filename, file_hash,
+          entry.get('subtotal') if entry.get('subtotal') is not None else 0,
+          entry.get('tax_amount') if entry.get('tax_amount') is not None else 0,
+          entry.get('receipt_total') if entry.get('receipt_total') is not None else 0,
+          entry.get('discount_amount') or 0,
           entry.get('store_credit_used') or 0, entry.get('prior_payments') or 0,
-          (entry.get('payment_notes') or '').strip() or None,
+          (entry.get('payment_method') or '').strip(),
+          (entry.get('payment_notes') or '').strip(),
+          (entry.get('store_number') or '').strip(),
+          (entry.get('transaction_number') or '').strip(),
           entry.get('tax_rate'), entry.get('raw_text')))
     expense_id = cursor.lastrowid
     for item in entry.get('items') or []:
@@ -1832,10 +1865,14 @@ def _form_to_ocr_result(form, items, raw_text=None):
         'date': date_val,
         'subtotal': form.subtotal.data if form.subtotal.data is not None else request.form.get('subtotal', ''),
         'tax_amount': form.tax_amount.data if form.tax_amount.data is not None else request.form.get('tax_amount', ''),
+        'receipt_total': form.receipt_total.data if form.receipt_total.data is not None else request.form.get('receipt_total', ''),
         'discount_amount': form.discount_amount.data if form.discount_amount.data is not None else request.form.get('discount_amount', ''),
         'store_credit_used': form.store_credit_used.data if form.store_credit_used.data is not None else request.form.get('store_credit_used', ''),
         'prior_payments': form.prior_payments.data if form.prior_payments.data is not None else request.form.get('prior_payments', ''),
+        'payment_method': form.payment_method.data if form.payment_method.data is not None else request.form.get('payment_method', ''),
         'payment_notes': form.payment_notes.data if form.payment_notes.data is not None else request.form.get('payment_notes', ''),
+        'store_number': form.store_number.data if form.store_number.data is not None else request.form.get('store_number', ''),
+        'transaction_number': form.transaction_number.data if form.transaction_number.data is not None else request.form.get('transaction_number', ''),
         'tax_rate': form.tax_rate.data if form.tax_rate.data is not None else request.form.get('tax_rate', ''),
         'raw_text': raw_text or form.raw_json.data,
         'items': items,
@@ -1865,12 +1902,16 @@ def new_expense():
                     manual=True,
                 )
 
-            subtotal_value = form.subtotal.data if form.subtotal.data is not None else None
-            tax_amount_value = form.tax_amount.data if form.tax_amount.data is not None else None
+            subtotal_value = form.subtotal.data if form.subtotal.data is not None else 0
+            tax_amount_value = form.tax_amount.data if form.tax_amount.data is not None else 0
             discount_amount = form.discount_amount.data if form.discount_amount.data is not None else 0
+            receipt_total_value = form.receipt_total.data if form.receipt_total.data is not None else round(subtotal_value + tax_amount_value - discount_amount, 2)
             store_credit_used = form.store_credit_used.data if form.store_credit_used.data is not None else 0
             prior_payments = form.prior_payments.data if form.prior_payments.data is not None else 0
-            payment_notes = (form.payment_notes.data or '').strip() or None
+            payment_method = (form.payment_method.data or '').strip()
+            payment_notes = (form.payment_notes.data or '').strip()
+            store_number = (form.store_number.data or '').strip()
+            transaction_number = (form.transaction_number.data or '').strip()
             tax_rate_value = form.tax_rate.data if form.tax_rate.data is not None else None
 
             conn = sqlite3.connect('receipts.db')
@@ -1879,10 +1920,11 @@ def new_expense():
                 INSERT INTO expenses (
                     user_id, merchant_name, location, address, amount, date, category,
                     description, receipt_filename, file_hash, subtotal, tax_amount,
-                    discount_amount, store_credit_used, prior_payments, payment_notes,
+                    receipt_total, discount_amount, store_credit_used, prior_payments,
+                    payment_method, payment_notes, store_number, transaction_number,
                     tax_rate, raw_json
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''', (
                 current_user.id,
                 form.merchant_name.data.strip(),
@@ -1896,10 +1938,14 @@ def new_expense():
                 doc_hash,
                 subtotal_value,
                 tax_amount_value,
+                receipt_total_value,
                 discount_amount,
                 store_credit_used,
                 prior_payments,
+                payment_method,
                 payment_notes,
+                store_number,
+                transaction_number,
                 tax_rate_value,
                 None,
             ))
@@ -1981,18 +2027,22 @@ def save_expense():
         else:
             actual_filename = filename
         
-        subtotal_value = form.subtotal.data if form.subtotal.data is not None else None
-        tax_amount_value = form.tax_amount.data if form.tax_amount.data is not None else None
+        subtotal_value = form.subtotal.data if form.subtotal.data is not None else 0
+        tax_amount_value = form.tax_amount.data if form.tax_amount.data is not None else 0
         discount_amount = form.discount_amount.data if form.discount_amount.data is not None else 0
+        receipt_total_value = form.receipt_total.data if form.receipt_total.data is not None else round(subtotal_value + tax_amount_value - discount_amount, 2)
         store_credit_used = form.store_credit_used.data if form.store_credit_used.data is not None else 0
         prior_payments = form.prior_payments.data if form.prior_payments.data is not None else 0
-        payment_notes = (form.payment_notes.data or '').strip() or None
+        payment_method = (form.payment_method.data or '').strip()
+        payment_notes = (form.payment_notes.data or '').strip()
+        store_number = (form.store_number.data or '').strip()
+        transaction_number = (form.transaction_number.data or '').strip()
         tax_rate_value = form.tax_rate.data if form.tax_rate.data is not None else None
         
         # Insert the main expense including advanced totals
         cursor.execute('''
-            INSERT INTO expenses (user_id, merchant_name, location, address, amount, date, category, description, receipt_filename, file_hash, subtotal, tax_amount, discount_amount, store_credit_used, prior_payments, payment_notes, tax_rate, raw_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO expenses (user_id, merchant_name, location, address, amount, date, category, description, receipt_filename, file_hash, subtotal, tax_amount, receipt_total, discount_amount, store_credit_used, prior_payments, payment_method, payment_notes, store_number, transaction_number, tax_rate, raw_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             current_user.id,
             form.merchant_name.data,
@@ -2006,10 +2056,14 @@ def save_expense():
             file_hash,
             subtotal_value,
             tax_amount_value,
+            receipt_total_value,
             discount_amount,
             store_credit_used,
             prior_payments,
+            payment_method,
             payment_notes,
+            store_number,
+            transaction_number,
             tax_rate_value,
             form.raw_json.data
         ))
@@ -2364,7 +2418,9 @@ def view_expenses():
     query = '''
         SELECT e.id, e.merchant_name, e.amount, e.date, e.category, e.description, e.receipt_filename,
                e.tax_amount, e.discount_amount, e.tax_rate, e.subtotal, e.location, e.address,
-               COUNT(ri.id) as item_count
+               COUNT(ri.id) as item_count,
+               e.receipt_total, e.store_credit_used, e.prior_payments, e.payment_method,
+               e.payment_notes, e.store_number, e.transaction_number
         FROM expenses e
         LEFT JOIN receipt_items ri ON e.id = ri.expense_id
         WHERE e.user_id = ?
@@ -2775,7 +2831,8 @@ def edit_expense(expense_id):
         cursor.execute('''
              SELECT id, merchant_name, amount, date, category, description, receipt_filename,
                  subtotal, tax_amount, discount_amount, tax_rate, location, address, raw_json,
-                 store_credit_used, prior_payments, payment_notes
+                 store_credit_used, prior_payments, payment_notes,
+                 receipt_total, payment_method, store_number, transaction_number
             FROM expenses 
             WHERE id = ? AND user_id = ?
         ''', (expense_id, current_user.id))
@@ -2814,12 +2871,16 @@ def edit_expense(expense_id):
             form.date.data = parse_date_string(reprocessed_data.get('date'))
                 
             form.category.data = reprocessed_data.get('category') or expense[4] or 'other'
+            form.receipt_total.data = reprocessed_data.get('receipt_total')
             form.subtotal.data = reprocessed_data.get('subtotal')
             form.tax_amount.data = reprocessed_data.get('tax_amount')
             form.discount_amount.data = reprocessed_data.get('discount_amount')
             form.store_credit_used.data = reprocessed_data.get('store_credit_used')
             form.prior_payments.data = reprocessed_data.get('prior_payments')
-            form.payment_notes.data = reprocessed_data.get('payment_notes')
+            form.payment_method.data = (reprocessed_data.get('payment_method') or '').strip()
+            form.payment_notes.data = reprocessed_data.get('payment_notes') or ''
+            form.store_number.data = reprocessed_data.get('store_number') or ''
+            form.transaction_number.data = reprocessed_data.get('transaction_number') or ''
             form.tax_rate.data = reprocessed_data.get('tax_rate')
             form.raw_json.data = reprocessed_data.get('raw_text')
             form.description.data = expense[5] # keep original description
@@ -2835,12 +2896,16 @@ def edit_expense(expense_id):
             form.date.data = parse_date_string(expense[3])
             form.category.data = expense[4]
             form.description.data = expense[5]
+            form.receipt_total.data = expense[17] if expense[17] is not None else 0
             form.subtotal.data = expense[7]
             form.tax_amount.data = expense[8]
             form.discount_amount.data = expense[9]
             form.store_credit_used.data = expense[14] if expense[14] is not None else 0
             form.prior_payments.data = expense[15] if expense[15] is not None else 0
-            form.payment_notes.data = expense[16]
+            form.payment_method.data = (expense[18] or '').strip()
+            form.payment_notes.data = expense[16] or ''
+            form.store_number.data = expense[19] or ''
+            form.transaction_number.data = expense[20] or ''
             form.tax_rate.data = expense[10]
             form.raw_json.data = expense[13]
             
@@ -2861,12 +2926,16 @@ def edit_expense(expense_id):
                 'address': expense[12],
                 'amount': expense[2],
                 'date': expense[3],
+                'receipt_total': expense[17] if expense[17] is not None else 0,
                 'subtotal': expense[7],
                 'tax_amount': expense[8],
                 'discount_amount': expense[9],
                 'store_credit_used': expense[14] if expense[14] is not None else 0,
                 'prior_payments': expense[15] if expense[15] is not None else 0,
-                'payment_notes': expense[16],
+                'payment_method': expense[18] or '',
+                'payment_notes': expense[16] or '',
+                'store_number': expense[19] or '',
+                'transaction_number': expense[20] or '',
                 'tax_rate': expense[10],
                 'raw_text': expense[13],
                 'location_match': location_match_data,
@@ -3168,7 +3237,8 @@ def api_reprocess_expense(expense_id):
     try:
         row = conn.execute(
             'SELECT id, merchant_name, date, amount, receipt_filename, subtotal, tax_amount, '
-            'discount_amount, store_credit_used, prior_payments, payment_notes, tax_rate '
+            'receipt_total, discount_amount, store_credit_used, prior_payments, payment_method, '
+            'payment_notes, store_number, transaction_number, tax_rate '
             'FROM expenses WHERE id = ? AND user_id = ?',
             (expense_id, current_user.id)
         ).fetchone()
@@ -3208,19 +3278,27 @@ def api_reprocess_expense(expense_id):
         subtotal_val = result.get('subtotal')
         if subtotal_val is None and items:
             subtotal_val = round(calculated_subtotal, 2)
+        if subtotal_val is None:
+            subtotal_val = 0.0
         tax_amount_val = result.get('tax_amount')
         if tax_amount_val is None:
             tax_amount_val = 0.0
         discount_val = result.get('discount_amount')
         if discount_val is None:
             discount_val = 0.0
+        receipt_total_val = result.get('receipt_total')
+        if receipt_total_val is None:
+            receipt_total_val = round(float(subtotal_val) + float(tax_amount_val) - float(discount_val), 2)
         store_credit_val = result.get('store_credit_used')
         if store_credit_val is None:
             store_credit_val = 0.0
         prior_payments_val = result.get('prior_payments')
         if prior_payments_val is None:
             prior_payments_val = 0.0
-        payment_notes_val = (result.get('payment_notes') or '').strip() or None
+        payment_method_val = (result.get('payment_method') or '').strip()
+        payment_notes_val = (result.get('payment_notes') or '').strip()
+        store_number_val = (result.get('store_number') or '').strip()
+        transaction_number_val = (result.get('transaction_number') or '').strip()
         tax_rate_val = result.get('tax_rate')
 
         new_amount = result.get('amount')
@@ -3235,18 +3313,18 @@ def api_reprocess_expense(expense_id):
             diff = final_amount - old_amt
             abs_diff = abs(diff)
             pct_diff = abs_diff / old_amt
-            explained_by_credit = (
-                store_credit_val > 0
-                and abs(diff + store_credit_val) <= 2.0
-                and store_credit_val <= old_amt * 0.75
+            total_deductions = float(store_credit_val) + float(prior_payments_val)
+            explained_by_deductions = (
+                total_deductions > 0
+                and (
+                    abs(diff + total_deductions) <= 2.0
+                    or abs(diff + float(store_credit_val)) <= 2.0
+                    or abs(diff + float(prior_payments_val)) <= 2.0
+                )
+                and float(store_credit_val) <= old_amt * 0.75
                 and bool(payment_notes_val)
             )
-            explained_by_prior = (
-                prior_payments_val > 0
-                and abs(diff - prior_payments_val) <= 2.0
-                and bool(payment_notes_val)
-            )
-            if abs_diff > 25.0 and pct_diff > 0.30 and not (explained_by_credit or explained_by_prior):
+            if abs_diff > 25.0 and pct_diff > 0.30 and not explained_by_deductions:
                 return jsonify({
                     'success': False,
                     'flagged': True,
@@ -3257,7 +3335,8 @@ def api_reprocess_expense(expense_id):
                     'proposed_amount': final_amount,
                     'error': (
                         f'Blocked large total change (${old_amt:.2f} → ${final_amount:.2f}; '
-                        f'credit=${store_credit_val:.2f}, prior=${prior_payments_val:.2f}) — review manually'
+                        f'receipt_total=${float(receipt_total_val):.2f}, credit=${float(store_credit_val):.2f}, '
+                        f'prior=${float(prior_payments_val):.2f}) — review manually'
                     ),
                 })
 
@@ -3265,13 +3344,14 @@ def api_reprocess_expense(expense_id):
         conn.execute('''
             INSERT INTO expense_history (
                 expense_id, old_date, old_amount, old_subtotal, old_tax_amount,
-                old_discount_amount, old_store_credit_used, old_prior_payments,
-                old_payment_notes, reason
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                old_receipt_total, old_discount_amount, old_store_credit_used, old_prior_payments,
+                old_payment_method, old_payment_notes, old_store_number, old_transaction_number, reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             expense_id, row['date'], row['amount'], row['subtotal'], row['tax_amount'],
-            row['discount_amount'], row['store_credit_used'], row['prior_payments'],
-            row['payment_notes'], 'batch_reprocess',
+            row['receipt_total'], row['discount_amount'], row['store_credit_used'], row['prior_payments'],
+            row['payment_method'], row['payment_notes'], row['store_number'], row['transaction_number'],
+            'batch_reprocess',
         ))
 
         # In-place UPDATE preserves expense.id (eBay Dashboard source_id stays intact)
@@ -3281,10 +3361,14 @@ def api_reprocess_expense(expense_id):
                 amount = ?,
                 subtotal = ?,
                 tax_amount = ?,
+                receipt_total = ?,
                 discount_amount = ?,
                 store_credit_used = ?,
                 prior_payments = ?,
+                payment_method = ?,
                 payment_notes = ?,
+                store_number = ?,
+                transaction_number = ?,
                 tax_rate = ?,
                 raw_json = ?,
                 reprocessed_at = CURRENT_TIMESTAMP
@@ -3294,10 +3378,14 @@ def api_reprocess_expense(expense_id):
             final_amount,
             subtotal_val,
             tax_amount_val,
+            receipt_total_val,
             discount_val,
             store_credit_val,
             prior_payments_val,
+            payment_method_val,
             payment_notes_val,
+            store_number_val,
+            transaction_number_val,
             tax_rate_val,
             result.get('raw_text'),
             expense_id,
@@ -3333,12 +3421,16 @@ def api_reprocess_expense(expense_id):
             'date_locked': date_locked,
             'old_amount': row['amount'],
             'amount': final_amount,
+            'receipt_total': receipt_total_val,
             'subtotal': subtotal_val,
             'tax_amount': tax_amount_val,
             'discount_amount': discount_val,
             'store_credit_used': store_credit_val,
             'prior_payments': prior_payments_val,
+            'payment_method': payment_method_val,
             'payment_notes': payment_notes_val,
+            'store_number': store_number_val,
+            'transaction_number': transaction_number_val,
             'item_count': len(items),
         })
     except Exception as e:
@@ -3386,19 +3478,24 @@ def update_expense(expense_id):
         final_filename = new_filename if new_filename else existing_filename
         final_hash = new_hash if new_filename else existing_hash
 
-        subtotal_value = form.subtotal.data if form.subtotal.data is not None else None
-        tax_amount_value = form.tax_amount.data if form.tax_amount.data is not None else None
+        subtotal_value = form.subtotal.data if form.subtotal.data is not None else 0
+        tax_amount_value = form.tax_amount.data if form.tax_amount.data is not None else 0
         discount_amount = form.discount_amount.data if form.discount_amount.data is not None else 0
+        receipt_total_value = form.receipt_total.data if form.receipt_total.data is not None else round(subtotal_value + tax_amount_value - discount_amount, 2)
         store_credit_used = form.store_credit_used.data if form.store_credit_used.data is not None else 0
         prior_payments = form.prior_payments.data if form.prior_payments.data is not None else 0
-        payment_notes = (form.payment_notes.data or '').strip() or None
+        payment_method = (form.payment_method.data or '').strip()
+        payment_notes = (form.payment_notes.data or '').strip()
+        store_number = (form.store_number.data or '').strip()
+        transaction_number = (form.transaction_number.data or '').strip()
         tax_rate_value = form.tax_rate.data if form.tax_rate.data is not None else None
 
         cursor.execute('''
             UPDATE expenses 
             SET merchant_name = ?, location = ?, address = ?, amount = ?, date = ?, category = ?, description = ?,
-                subtotal = ?, tax_amount = ?, discount_amount = ?,
-                store_credit_used = ?, prior_payments = ?, payment_notes = ?,
+                subtotal = ?, tax_amount = ?, receipt_total = ?, discount_amount = ?,
+                store_credit_used = ?, prior_payments = ?, payment_method = ?, payment_notes = ?,
+                store_number = ?, transaction_number = ?,
                 tax_rate = ?, receipt_filename = ?, file_hash = ?
             WHERE id = ? AND user_id = ?
         ''', (
@@ -3411,10 +3508,14 @@ def update_expense(expense_id):
             form.description.data,
             subtotal_value,
             tax_amount_value,
+            receipt_total_value,
             discount_amount,
             store_credit_used,
             prior_payments,
+            payment_method,
             payment_notes,
+            store_number,
+            transaction_number,
             tax_rate_value,
             final_filename,
             final_hash,
@@ -3467,8 +3568,9 @@ def update_expense_field(expense_id):
         
         # Validate field name - allow editing of additional numeric fields
         allowed_fields = [
-            'merchant_name', 'category', 'amount', 'tax_amount', 'discount_amount',
-            'store_credit_used', 'prior_payments', 'payment_notes', 'subtotal', 'tax_rate'
+            'merchant_name', 'category', 'amount', 'receipt_total', 'tax_amount', 'discount_amount',
+            'store_credit_used', 'prior_payments', 'payment_method', 'payment_notes',
+            'store_number', 'transaction_number', 'subtotal', 'tax_rate'
         ]
         if field not in allowed_fields:
             return jsonify({'success': False, 'error': 'Invalid field name'})
@@ -3646,13 +3748,17 @@ def _process_bulk_receipt_task(task):
             'file_hash': file_hash,
             'receipt_filename': receipt_filename,
             'items': serialize_items(ocr_result.get('items')),
-            'subtotal': ocr_result.get('subtotal'),
-            'tax_amount': ocr_result.get('tax_amount'),
+            'subtotal': ocr_result.get('subtotal') if ocr_result.get('subtotal') is not None else 0,
+            'tax_amount': ocr_result.get('tax_amount') if ocr_result.get('tax_amount') is not None else 0,
+            'receipt_total': ocr_result.get('receipt_total') if ocr_result.get('receipt_total') is not None else 0,
             'tax_rate': ocr_result.get('tax_rate'),
-            'discount_amount': ocr_result.get('discount_amount'),
+            'discount_amount': ocr_result.get('discount_amount') or 0,
             'store_credit_used': ocr_result.get('store_credit_used') or 0,
             'prior_payments': ocr_result.get('prior_payments') or 0,
-            'payment_notes': ocr_result.get('payment_notes'),
+            'payment_method': ocr_result.get('payment_method') or '',
+            'payment_notes': ocr_result.get('payment_notes') or '',
+            'store_number': ocr_result.get('store_number') or '',
+            'transaction_number': ocr_result.get('transaction_number') or '',
             'raw_json': ocr_result.get('raw_text'),
             'duplicate_flag': duplicate_flag,
             'duplicate_examples': [{
@@ -3869,9 +3975,10 @@ def bulk_upload_confirm():
                         INSERT INTO expenses (
                             user_id, merchant_name, location, address, amount, date, category,
                             description, receipt_filename, file_hash,
-                            subtotal, tax_amount, discount_amount,
-                            store_credit_used, prior_payments, payment_notes, tax_rate, raw_json
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            subtotal, tax_amount, receipt_total, discount_amount,
+                            store_credit_used, prior_payments, payment_method, payment_notes,
+                            store_number, transaction_number, tax_rate, raw_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ''', (
                         current_user.id,
                         merchant_name,
@@ -3883,12 +3990,16 @@ def bulk_upload_confirm():
                         entry.get('description'),
                         entry.get('receipt_filename'),
                         entry.get('file_hash'),
-                        entry.get('subtotal'),
-                        entry.get('tax_amount'),
-                        entry.get('discount_amount'),
+                        entry.get('subtotal') if entry.get('subtotal') is not None else 0,
+                        entry.get('tax_amount') if entry.get('tax_amount') is not None else 0,
+                        entry.get('receipt_total') if entry.get('receipt_total') is not None else 0,
+                        entry.get('discount_amount') or 0,
                         entry.get('store_credit_used') or 0,
                         entry.get('prior_payments') or 0,
-                        entry.get('payment_notes'),
+                        entry.get('payment_method') or '',
+                        entry.get('payment_notes') or '',
+                        entry.get('store_number') or '',
+                        entry.get('transaction_number') or '',
                         entry.get('tax_rate'),
                         entry.get('raw_json')
                     ))
@@ -4260,13 +4371,16 @@ def reanalyze_receipt(expense_id):
             print(f"Error in re-analyze: {error_msg}")
             return jsonify({'success': False, 'error': error_msg}), 500
             
-        # Get tax, discount, store credit, prior payments, and payment notes
+        # Get tax, discount, receipt_total, store credit, prior payments, payment method/notes, store/trans #
         tax_amount = result.get('tax_amount', 0.0) or 0.0
         tax_rate = result.get('tax_rate')
         discount_amount = result.get('discount_amount', 0.0) or 0.0
         store_credit_used = result.get('store_credit_used', 0.0) or 0.0
         prior_payments = result.get('prior_payments', 0.0) or 0.0
-        payment_notes = result.get('payment_notes')
+        payment_method = (result.get('payment_method') or '').strip()
+        payment_notes = (result.get('payment_notes') or '').strip()
+        store_number = (result.get('store_number') or '').strip()
+        transaction_number = (result.get('transaction_number') or '').strip()
         
         # For thrift stores, explicitly set tax to 0 if not found
         merchant_name = (result.get('merchant_name') or '').lower()
@@ -4306,26 +4420,28 @@ def reanalyze_receipt(expense_id):
         
         print(f"Calculated subtotal from items: {calculated_subtotal}")
         final_subtotal = result.get('subtotal') if result.get('subtotal') is not None else calculated_subtotal
-        
-        # Derive discount if not provided (excluding store credit; amount already includes prior layaway payments)
-        if (discount_amount is None or discount_amount == 0) and result.get('amount') is not None:
-            derived = round(final_subtotal + tax_amount - store_credit_used - float(result.get('amount', 0)), 2)
-            if derived > 0.009:
-                discount_amount = derived
-        
-        # Update expense with tax, discount, store credit, prior payments, payment notes, and subtotal
+        receipt_total = result.get('receipt_total')
+        if receipt_total is None:
+            receipt_total = round(float(final_subtotal) + float(tax_amount) - float(discount_amount), 2)
+
+        # Update expense with all extracted financial & reconciliation fields
         conn.execute("""
             UPDATE expenses 
-            SET subtotal = ?, tax_amount = ?, discount_amount = ?,
-                store_credit_used = ?, prior_payments = ?, payment_notes = ?, tax_rate = ?
+            SET subtotal = ?, tax_amount = ?, receipt_total = ?, discount_amount = ?,
+                store_credit_used = ?, prior_payments = ?, payment_method = ?, payment_notes = ?,
+                store_number = ?, transaction_number = ?, tax_rate = ?
             WHERE id = ?
         """, (
             final_subtotal,
             tax_amount,
+            receipt_total,
             discount_amount,
             store_credit_used,
             prior_payments,
+            payment_method,
             payment_notes,
+            store_number,
+            transaction_number,
             tax_rate,
             expense_id
         ))
@@ -4574,16 +4690,24 @@ def _api_user_id():
 def _api_expense_dict(row):
     d = dict(row)
     d['has_receipt'] = bool(d.pop('receipt_filename'))
+    d['subtotal'] = d.get('subtotal') if d.get('subtotal') is not None else 0.0
+    d['tax_amount'] = d.get('tax_amount') if d.get('tax_amount') is not None else 0.0
+    d['discount_amount'] = d.get('discount_amount') if d.get('discount_amount') is not None else 0.0
+    d['receipt_total'] = d.get('receipt_total') if d.get('receipt_total') is not None else 0.0
     d['store_credit_used'] = d.get('store_credit_used') if d.get('store_credit_used') is not None else 0.0
     d['prior_payments'] = d.get('prior_payments') if d.get('prior_payments') is not None else 0.0
-    d['payment_notes'] = d.get('payment_notes')
+    d['payment_method'] = d.get('payment_method') or ''
+    d['payment_notes'] = d.get('payment_notes') or ''
+    d['store_number'] = d.get('store_number') or ''
+    d['transaction_number'] = d.get('transaction_number') or ''
     d['url'] = url_for('edit_expense', expense_id=d['id'], _external=True)
     return d
 
 
 _API_EXPENSE_SQL = (
-    'SELECT e.id, e.date, e.merchant_name, e.amount, e.subtotal, e.tax_amount, e.discount_amount, '
-    'e.store_credit_used, e.prior_payments, e.payment_notes, '
+    'SELECT e.id, e.date, e.merchant_name, e.amount, e.receipt_total, e.subtotal, e.tax_amount, e.discount_amount, '
+    'e.store_credit_used, e.prior_payments, e.payment_method, e.payment_notes, '
+    'e.store_number, e.transaction_number, '
     'e.category, e.description, e.location, e.address, e.receipt_filename, e.file_hash, e.created_at, '
     '(SELECT COUNT(*) FROM receipt_items i WHERE i.expense_id = e.id) AS item_count '
     'FROM expenses e WHERE e.user_id = ?'
@@ -4703,8 +4827,9 @@ def push_receipt(expense_id):
     try:
         cursor.execute(
             'SELECT id, merchant_name, location, address, amount, date, category, '
-            'subtotal, tax_amount, tax_rate, discount_amount, '
-            'store_credit_used, prior_payments, payment_notes, file_hash '
+            'subtotal, tax_amount, receipt_total, tax_rate, discount_amount, '
+            'store_credit_used, prior_payments, payment_method, payment_notes, '
+            'store_number, transaction_number, receipt_filename, file_hash '
             'FROM expenses WHERE id = ? AND user_id = ?',
             (expense_id, current_user.id)
         )
@@ -4713,8 +4838,9 @@ def push_receipt(expense_id):
             return jsonify({'success': False, 'error': 'Expense not found'}), 404
 
         (exp_id, merchant_name, location, address, amount, date,
-         category, subtotal, tax_amount, tax_rate, discount_amount,
-         store_credit_used, prior_payments, payment_notes, file_hash) = row
+         category, subtotal, tax_amount, receipt_total, tax_rate, discount_amount,
+         store_credit_used, prior_payments, payment_method, payment_notes,
+         store_number, transaction_number, receipt_filename, file_hash) = row
 
         cursor.execute(
             'SELECT description, sku, price, quantity FROM receipt_items WHERE expense_id = ?',
@@ -4731,13 +4857,18 @@ def push_receipt(expense_id):
         'date': date,
         'merchant_name': merchant_name,
         'amount': amount,
-        'subtotal': subtotal,
-        'tax_amount': tax_amount,
+        'receipt_total': receipt_total if receipt_total is not None else 0.0,
+        'subtotal': subtotal if subtotal is not None else 0.0,
+        'tax_amount': tax_amount if tax_amount is not None else 0.0,
         'tax_rate': tax_rate,
-        'discount_amount': discount_amount,
+        'discount_amount': discount_amount if discount_amount is not None else 0.0,
         'store_credit_used': store_credit_used if store_credit_used is not None else 0.0,
         'prior_payments': prior_payments if prior_payments is not None else 0.0,
-        'payment_notes': payment_notes,
+        'payment_method': payment_method or '',
+        'payment_notes': payment_notes or '',
+        'store_number': store_number or '',
+        'transaction_number': transaction_number or '',
+        'has_receipt': bool(receipt_filename),
         'category': category,
         'address': address,
         'location': location,
@@ -4777,8 +4908,9 @@ def push_all_receipts():
     try:
         cursor.execute(
             'SELECT id, merchant_name, location, address, amount, date, category, '
-            'subtotal, tax_amount, tax_rate, discount_amount, '
-            'store_credit_used, prior_payments, payment_notes, file_hash '
+            'subtotal, tax_amount, receipt_total, tax_rate, discount_amount, '
+            'store_credit_used, prior_payments, payment_method, payment_notes, '
+            'store_number, transaction_number, receipt_filename, file_hash '
             'FROM expenses WHERE user_id = ? ORDER BY date DESC',
             (current_user.id,)
         )
@@ -4792,8 +4924,9 @@ def push_all_receipts():
 
     for row in rows:
         (exp_id, merchant_name, location, address, amount, date,
-         category, subtotal, tax_amount, tax_rate, discount_amount,
-         store_credit_used, prior_payments, payment_notes, file_hash) = row
+         category, subtotal, tax_amount, receipt_total, tax_rate, discount_amount,
+         store_credit_used, prior_payments, payment_method, payment_notes,
+         store_number, transaction_number, receipt_filename, file_hash) = row
 
         conn2 = sqlite3.connect('receipts.db')
         c2 = conn2.cursor()
@@ -4809,11 +4942,18 @@ def push_all_receipts():
 
         payload = {
             'date': date, 'merchant_name': merchant_name, 'amount': amount,
-            'subtotal': subtotal, 'tax_amount': tax_amount, 'tax_rate': tax_rate,
-            'discount_amount': discount_amount,
+            'receipt_total': receipt_total if receipt_total is not None else 0.0,
+            'subtotal': subtotal if subtotal is not None else 0.0,
+            'tax_amount': tax_amount if tax_amount is not None else 0.0,
+            'tax_rate': tax_rate,
+            'discount_amount': discount_amount if discount_amount is not None else 0.0,
             'store_credit_used': store_credit_used if store_credit_used is not None else 0.0,
             'prior_payments': prior_payments if prior_payments is not None else 0.0,
-            'payment_notes': payment_notes,
+            'payment_method': payment_method or '',
+            'payment_notes': payment_notes or '',
+            'store_number': store_number or '',
+            'transaction_number': transaction_number or '',
+            'has_receipt': bool(receipt_filename),
             'category': category,
             'address': address, 'location': location,
             'source_id': exp_id, 'file_hash': file_hash, 'items': items,
